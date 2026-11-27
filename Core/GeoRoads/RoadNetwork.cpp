@@ -2,6 +2,8 @@
 
 #include "RoadNetwork.h"
 #include "RoadDesign.h"
+#include "RoadAlign.h"
+#include "RoadPlaces.h"
 
 #include <algorithm>
 #include <cctype>
@@ -336,7 +338,7 @@ namespace georoads
 		 *  close, otherwise where it is nearest (that road split in two there, the dead end's node moved onto it) */
 		void JoinLooseEnds(RoadGraph& Graph)
 		{
-			constexpr double LooseEndGap = 250.0;	// cm beyond the other road's edge
+			constexpr double LooseEndGap = 300.0;	// cm beyond the other road's edge (a car park entrance drawn 2.8 m short of the kerb is meant to join)
 			constexpr double AtEnd = 300.0;	// cm: nearer than this to the other road's end, joined to that end
 			constexpr double Cell = 2000.0;
 			auto CellKey = [](int64_t X, int64_t Y) { return (static_cast<uint64_t>(X & 0xFFFFFFFF) << 32) | static_cast<uint64_t>(Y & 0xFFFFFFFF); };
@@ -518,119 +520,6 @@ namespace georoads
 			if (Log && Closed + Bridged > 0)
 			{
 				Log(Format("[Roads] tunnels tidied: %d short stretches between tunnels made tunnel, %d short tunnels between bridges made bridge", Closed, Bridged));
-			}
-		}
-
-		/** A road underground is drawn by hand from below ground (nobody could trace it from the air), and its line comes out
-		 *  kinked: Monaco's tunnels turned up to 50 degrees in 10 m where the real ones curve smoothly. Each is laid as a road
-		 *  is: its points spread evenly (every FairStep), then faired: each moved towards where its neighbours two either
-		 *  side would put it on a straight or evenly bending line (the fourth difference to nothing), held lightly to the
-		 *  map's line and never further from it than FairReach; beyond each end, the road it carries straight on from there
-		 *  stands in for its next points, so it leaves and meets its junctions in line with them. The road editor's "flow"
-		 *  (road_editor.gd, L) is the same. Roads in the open (traced from photos), roundabouts and short links stay as mapped */
-		void FairUnderground(RoadGraph& Graph, const LogFn& Log)
-		{
-			constexpr double FairStep = 400.0;		// cm between a faired road's points
-			constexpr double MinLength = 2000.0;	// cm: shorter roads (links in junctions) stay as mapped
-			constexpr double FairReach = 400.0;		// cm a point may move from the map's line, at most
-			constexpr int32_t Rounds = 300;
-			constexpr double Fair = 0.04, Hold = 0.005;
-			int32_t Faired = 0;
-			double Most = 0.0;
-			for (int32_t EdgeIndex = 0; EdgeIndex < static_cast<int32_t>(Graph.Edges.size()); ++EdgeIndex)
-			{
-				RoadEdge& Edge = Graph.Edges[EdgeIndex];
-				if (!(Edge.bTunnel || Edge.Layer < 0) || Edge.bRoundabout || Edge.StartNode == Edge.EndNode || Edge.Points.size() < 2)
-				{
-					continue;
-				}
-				// (evenly spread)
-				double Length = 0.0;
-				for (size_t i = 0; i + 1 < Edge.Points.size(); ++i)
-				{
-					Length += Distance(Edge.Points[i], Edge.Points[i + 1]);
-				}
-				if (Length < MinLength)
-				{
-					continue;
-				}
-				const int32_t N = std::max(4, static_cast<int32_t>(std::lround(Length / FairStep)) + 1);
-				std::vector<Vec2> P(N);
-				{
-					size_t Segment = 0;
-					double SegmentStart = 0.0;
-					for (int32_t k = 0; k < N; ++k)
-					{
-						const double Want = Length * k / (N - 1);
-						while (Segment + 2 < Edge.Points.size() && SegmentStart + Distance(Edge.Points[Segment], Edge.Points[Segment + 1]) < Want)
-						{
-							SegmentStart += Distance(Edge.Points[Segment], Edge.Points[Segment + 1]);
-							++Segment;
-						}
-						const double L = Distance(Edge.Points[Segment], Edge.Points[Segment + 1]);
-						const double T = L > 1.0e-6 ? std::clamp((Want - SegmentStart) / L, 0.0, 1.0) : 0.0;
-						P[k] = Edge.Points[Segment] + (Edge.Points[Segment + 1] - Edge.Points[Segment]) * T;
-					}
-					P.front() = Edge.Points.front();
-					P.back() = Edge.Points.back();
-				}
-				const std::vector<Vec2> Mapped = P;
-				// (beyond each end: where it would be carrying straight on from the road it joins there most in line)
-				auto CarryOn = [&](int32_t Node, const Vec2& At, const Vec2& Next)
-				{
-					const Vec2 Out = (Next - At).Normal();
-					const double Step = Distance(At, Next);
-					Vec2 Best = At - (Next - At);
-					double BestDot = 0.3;
-					for (const int32_t Other : Graph.Nodes[Node].Edges)
-					{
-						const RoadEdge& Road = Graph.Edges[Other];
-						if (Other == EdgeIndex || Road.Points.size() < 2)
-						{
-							continue;
-						}
-						const Vec2 Beside = Road.StartNode == Node ? Road.Points[1] : Road.Points[Road.Points.size() - 2];
-						const Vec2 In = (At - Beside).Normal();
-						const double D = Dot(In, Out);
-						if (D > BestDot)
-						{
-							BestDot = D;
-							Best = At + In * Step;
-						}
-					}
-					return Best;
-				};
-				const Vec2 Before = CarryOn(Edge.StartNode, P[0], P[1]);
-				const Vec2 After = CarryOn(Edge.EndNode, P[N - 1], P[N - 2]);
-				std::vector<Vec2> Q(N);
-				for (int32_t Round = 0; Round < Rounds; ++Round)
-				{
-					Q = P;
-					for (int32_t i = 1; i + 1 < N; ++i)
-					{
-						const Vec2 A = i >= 2 ? P[i - 2] : Before;
-						const Vec2 D = i + 2 < N ? P[i + 2] : After;
-						const Vec2 Fourth = A - P[i - 1] * 4.0 + P[i] * 6.0 - P[i + 1] * 4.0 + D;
-						Vec2 Next = P[i] - Fourth * Fair + (Mapped[i] - P[i]) * Hold;
-						const Vec2 Off = Next - Mapped[i];
-						if (Off.Size() > FairReach)
-						{
-							Next = Mapped[i] + Off * (FairReach / Off.Size());
-						}
-						Q[i] = Next;
-					}
-					std::swap(P, Q);
-				}
-				for (int32_t i = 0; i < N; ++i)
-				{
-					Most = std::max(Most, Distance(P[i], Mapped[i]));
-				}
-				Edge.Points = std::move(P);
-				++Faired;
-			}
-			if (Log && Faired > 0)
-			{
-				Log(Format("[Roads] %d roads underground laid to flow (kinks of the hand-drawn map eased into curves, at most %.1f m off it)", Faired, Most / 100.0));
 			}
 		}
 
@@ -820,316 +709,6 @@ namespace georoads
 			}
 		}
 
-		/** A roundabout is mapped as a ring of roads; given its lanes, the ring the map drew can leave no island in the middle
-		 *  and its roads' mouths crowding each other (Giratoire Canton under Monaco: a ring 12 m across with 9.5 m of lanes,
-		 *  six roads joining it). The ring is made as wide as its joins need: round its outer edge, each two neighbouring
-		 *  roads' mouths and a kerb between them; never less than a real island in the middle. It grows out from its centre,
-		 *  the roads joining it easing out to meet it, never more than the shortest of them leaves room for. */
-		void WidenRoundabouts(RoadGraph& Graph, const LogFn& Log)
-		{
-			constexpr double MinIsland = 200.0;		// cm, the island's radius at least (UK CD 116: a normal roundabout's island is 4 m across or more)
-			constexpr double MouthGap = 0.0;		// cm round the outer edge between two neighbouring roads' mouths beyond their own widths (their kerbs may meet)
-			// how far its radius may grow (cm, and times the map's): a ring underground was drawn from memory and may move further; one in
-			// the open was traced from aerial photos and is mostly right
-			constexpr double MaxGrowUnder = 1000.0, MaxScaleUnder = 2.0, MaxGrowOpen = 400.0, MaxScaleOpen = 1.25;
-			constexpr double Blend = 3000.0;		// cm beyond its outer edge over which the stretch fades to nothing
-
-			const int32_t NumEdges = static_cast<int32_t>(Graph.Edges.size());
-			std::vector<int32_t> Parent(NumEdges);
-			for (int32_t i = 0; i < NumEdges; ++i)
-			{
-				Parent[i] = i;
-			}
-			auto Find = [&Parent](int32_t i) { while (Parent[i] != i) { i = Parent[i] = Parent[Parent[i]]; } return i; };
-			for (const RoadNode& Node : Graph.Nodes)
-			{
-				int32_t First = -1;
-				for (const int32_t Edge : Node.Edges)
-				{
-					if (!Graph.Edges[Edge].bRoundabout)
-					{
-						continue;
-					}
-					if (First < 0)
-					{
-						First = Edge;
-					}
-					else
-					{
-						Parent[Find(Edge)] = Find(First);
-					}
-				}
-			}
-			std::unordered_map<int32_t, std::vector<int32_t>> Rings;
-			for (int32_t Edge = 0; Edge < NumEdges; ++Edge)
-			{
-				if (Graph.Edges[Edge].bRoundabout && Graph.Edges[Edge].StartNode != Graph.Edges[Edge].EndNode)
-				{
-					Rings[Find(Edge)].push_back(Edge);
-				}
-			}
-
-			int32_t Widened = 0;
-			for (auto& [Root, Edges] : Rings)
-			{
-				// a closed ring: every node on it has two of its roads
-				std::unordered_map<int32_t, int32_t> Uses;
-				for (const int32_t Edge : Edges)
-				{
-					++Uses[Graph.Edges[Edge].StartNode];
-					++Uses[Graph.Edges[Edge].EndNode];
-				}
-				bool bClosed = Edges.size() >= 2;
-				for (const auto& [Node, Count] : Uses)
-				{
-					bClosed &= Count == 2;
-				}
-				if (!bClosed)
-				{
-					continue;	// (cut by the edge of the map, or not a ring)
-				}
-				// its centre and radius (along its middle), from its line weighted by length; its lanes' half width
-				Vec2 Centre;
-				double Length = 0.0;
-				float RingHalf = 0.0f;
-				for (const int32_t Edge : Edges)
-				{
-					const std::vector<Vec2>& P = Graph.Edges[Edge].Points;
-					for (size_t i = 0; i + 1 < P.size(); ++i)
-					{
-						const double L = Distance(P[i], P[i + 1]);
-						Centre = Centre + (P[i] + P[i + 1]) * (0.5 * L);
-						Length += L;
-					}
-					RingHalf = std::max(RingHalf, Graph.Edges[Edge].MaxHalfWidth());
-				}
-				if (Length < 1000.0)
-				{
-					continue;
-				}
-				Centre = Centre * (1.0 / Length);
-				double Radius = 0.0;
-				for (const int32_t Edge : Edges)
-				{
-					const std::vector<Vec2>& P = Graph.Edges[Edge].Points;
-					for (size_t i = 0; i + 1 < P.size(); ++i)
-					{
-						Radius += Distance(Centre, (P[i] + P[i + 1]) * 0.5) * Distance(P[i], P[i + 1]);
-					}
-				}
-				Radius /= Length;
-
-				// the roads joining it: where round the ring (each node's mouth: its roads side by side), and how wide
-				struct Mouth { double Angle; double Half; int32_t Node; std::string Name; };
-				std::vector<Mouth> Mouths;
-				for (const auto& [Node, Count] : Uses)
-				{
-					double Half = 0.0;
-					std::string Name;
-					for (const int32_t Edge : Graph.Nodes[Node].Edges)
-					{
-						const RoadEdge& Road = Graph.Edges[Edge];
-						if (Road.bRoundabout)
-						{
-							continue;
-						}
-						Half += Road.MaxHalfWidth();
-						Name = Road.Name;
-					}
-					if (Half > 0.0)
-					{
-						const Vec2 D = Graph.Nodes[Node].Position - Centre;
-						Mouths.push_back({ std::atan2(D.Y, D.X), Half, Node, Name });
-					}
-				}
-				std::sort(Mouths.begin(), Mouths.end(), [](const Mouth& A, const Mouth& B) { return A.Angle < B.Angle; });
-				double Needed = MinIsland + RingHalf;
-				for (size_t i = 0; i < Mouths.size() && Mouths.size() >= 2; ++i)
-				{
-					const Mouth& A = Mouths[i];
-					const Mouth& B = Mouths[(i + 1) % Mouths.size()];
-					double Gap = B.Angle - A.Angle;
-					if (Gap <= 0.0)
-					{
-						Gap += 2.0 * 3.14159265358979;
-					}
-					if (!A.Name.empty() && A.Name == B.Name)
-					{
-						continue;	// (the two halves of one road, in and out: side by side as the map has them)
-					}
-					// (round the outer edge: the arc between the two nodes holds half of each mouth and the kerb between)
-					Needed = std::max(Needed, (A.Half + B.Half + MouthGap) / std::max(Gap, 0.05) - RingHalf);
-				}
-				bool bUnder = false;
-				for (const int32_t Edge : Edges)
-				{
-					bUnder |= Graph.Edges[Edge].bTunnel || Graph.Edges[Edge].Layer < 0;
-				}
-				const double NewRadius = std::min({ Needed, Radius + (bUnder ? MaxGrowUnder : MaxGrowOpen), (bUnder ? MaxScaleUnder : MaxScaleOpen) * Radius });
-				if (NewRadius < Radius + 50.0)
-				{
-					continue;
-				}
-				const double Scale = NewRadius / Radius;
-
-				// the map stretched round it like a rubber sheet: the ring and everything inside grow with it; beyond its outer
-				// edge every road and junction (at any level) is pushed out by less and less, to nothing Blend further on, so
-				// whatever joins it, and the junctions just beyond, stay joined exactly as the map has them
-				const double Outer = Radius + RingHalf, Push = (NewRadius - Radius) * (Outer / Radius);
-				const double Reach = std::max(Blend, 2.5 * Push);	// (wide enough that the stretch never folds back)
-				auto Warp = [&](Vec2& P)
-				{
-					const Vec2 D = P - Centre;
-					const double R = D.Size();
-					if (R < 1.0 || R > Outer + Reach)
-					{
-						return;
-					}
-					const double T = std::clamp((R - Outer) / Reach, 0.0, 1.0);
-					const double NewR = R <= Outer ? R * (Outer + Push) / Outer : R + Push * (1.0 - T * T * (3.0 - 2.0 * T));
-					P = Centre + D * (NewR / R);
-				};
-				for (RoadNode& Node : Graph.Nodes)
-				{
-					Warp(Node.Position);
-				}
-				for (RoadEdge& Road : Graph.Edges)
-				{
-					for (Vec2& P : Road.Points)
-					{
-						Warp(P);
-					}
-				}
-				++Widened;
-				if (Log)
-				{
-					Log(Format("[Roads] roundabout%s at x %.0f y %.0f widened: %.1f -> %.1f m across its middle (%d roads join it; island %.1f -> %.1f m across)",
-						bUnder ? " (underground)" : "", Centre.X, Centre.Y, 2.0 * Radius / 100.0, 2.0 * NewRadius / 100.0, static_cast<int32_t>(Mouths.size()),
-						std::max(0.0, 2.0 * (Radius - RingHalf)) / 100.0, std::max(0.0, 2.0 * (NewRadius - RingHalf)) / 100.0));
-				}
-			}
-			if (Log && Widened > 0)
-			{
-				Log(Format("[Roads] %d roundabouts made wide enough for the roads joining them", Widened));
-			}
-		}
-
-		/** A dual carriageway is mapped as two one-way roads, one each way, their middle lines as far apart as the map drew
-		 *  them; given the class's usual width each, the two halves can lie over each other (Boulevard du Larvotto's were
-		 *  9.6 m each with their lines 6 m apart). Where a one-way road runs beside another going the other way on the same
-		 *  level, both are made to fit the space between their lines: their shoulders first, then their lanes, never under
-		 *  a narrow lane each */
-		void NarrowTwins(RoadGraph& Graph)
-		{
-			constexpr double Cell = 2000.0;
-			constexpr float MinHalf = 160.0f;	// cm: the narrowest a one-way half gets
-			constexpr double Gap = 30.0;	// cm left between the two
-			auto CellKey = [](int64_t X, int64_t Y) { return (static_cast<uint64_t>(X & 0xFFFFFFFF) << 32) | static_cast<uint64_t>(Y & 0xFFFFFFFF); };
-			std::unordered_map<uint64_t, std::vector<std::pair<int32_t, int32_t>>> Grid;
-			const int32_t NumEdges = static_cast<int32_t>(Graph.Edges.size());
-			for (int32_t EdgeIndex = 0; EdgeIndex < NumEdges; ++EdgeIndex)
-			{
-				const RoadEdge& Edge = Graph.Edges[EdgeIndex];
-				if (!Edge.bOneway)
-				{
-					continue;
-				}
-				for (int32_t i = 0; i + 1 < static_cast<int32_t>(Edge.Points.size()); ++i)
-				{
-					const Vec2 Middle = (Edge.Points[i] + Edge.Points[i + 1]) * 0.5;
-					Grid[CellKey(static_cast<int64_t>(std::floor(Middle.X / Cell)), static_cast<int64_t>(std::floor(Middle.Y / Cell)))].emplace_back(EdgeIndex, i);
-				}
-			}
-			// the closest each one-way road comes to a twin beside it (its line to the twin's line)
-			std::vector<double> Closest(NumEdges, std::numeric_limits<double>::max());
-			std::vector<int32_t> Twin(NumEdges, -1);
-			for (int32_t EdgeIndex = 0; EdgeIndex < NumEdges; ++EdgeIndex)
-			{
-				const RoadEdge& Edge = Graph.Edges[EdgeIndex];
-				if (!Edge.bOneway)
-				{
-					continue;
-				}
-				for (int32_t i = 0; i + 1 < static_cast<int32_t>(Edge.Points.size()); ++i)
-				{
-					const Vec2 A = Edge.Points[i], AB = Edge.Points[i + 1] - A;
-					const double Length = AB.Size();
-					if (Length < 100.0)
-					{
-						continue;
-					}
-					const Vec2 Middle = A + AB * 0.5;
-					const int64_t CX = static_cast<int64_t>(std::floor(Middle.X / Cell)), CY = static_cast<int64_t>(std::floor(Middle.Y / Cell));
-					for (int64_t X = CX - 1; X <= CX + 1; ++X)
-					{
-						for (int64_t Y = CY - 1; Y <= CY + 1; ++Y)
-						{
-							const auto Found = Grid.find(CellKey(X, Y));
-							if (Found == Grid.end())
-							{
-								continue;
-							}
-							for (const auto& [Other, Segment] : Found->second)
-							{
-								const RoadEdge& Road = Graph.Edges[Other];
-								if (Other == EdgeIndex || Road.Layer != Edge.Layer || Road.bTunnel != Edge.bTunnel)
-								{
-									continue;
-								}
-								const Vec2 C = Road.Points[Segment], CD = Road.Points[Segment + 1] - C;
-								const double LengthCD = CD.Size();
-								// going the other way, side by side (not a junction's corner)
-								if (LengthCD < 100.0 || Dot(AB, CD) / (Length * LengthCD) > -0.9)
-								{
-									continue;
-								}
-								const double T = Dot(Middle - C, CD) / (LengthCD * LengthCD);
-								if (T <= 0.0 || T >= 1.0)
-								{
-									continue;
-								}
-								const double Apart = Distance(C + CD * T, Middle);
-								if (Apart < Edge.HalfWidth + Road.HalfWidth + std::max(Edge.ShoulderLeft, Edge.ShoulderRight) + std::max(Road.ShoulderLeft, Road.ShoulderRight)
-									&& Apart < Closest[EdgeIndex])
-								{
-									Closest[EdgeIndex] = Apart;
-									Twin[EdgeIndex] = Other;
-								}
-							}
-						}
-					}
-				}
-			}
-			for (int32_t EdgeIndex = 0; EdgeIndex < NumEdges; ++EdgeIndex)
-			{
-				if (Twin[EdgeIndex] < 0)
-				{
-					continue;
-				}
-				// this half's share of the space: in proportion to its own width and its twin's
-				RoadEdge& Edge = Graph.Edges[EdgeIndex];
-				const RoadEdge& Other = Graph.Edges[Twin[EdgeIndex]];
-				const double Own = Edge.HalfWidth + std::max(Edge.ShoulderLeft, Edge.ShoulderRight);
-				const double Theirs = Other.HalfWidth + std::max(Other.ShoulderLeft, Other.ShoulderRight);
-				const double Share = (Closest[EdgeIndex] - Gap) * Own / std::max(1.0, Own + Theirs);
-				double Over = Own - Share;
-				if (Over <= 0.0)
-				{
-					continue;
-				}
-				const double Cut = std::min(Over, Own - Edge.HalfWidth);	// (the shoulders first)
-				for (float* Shoulder : { &Edge.ShoulderLeft, &Edge.ShoulderRight })
-				{
-					*Shoulder = static_cast<float>(std::max(0.0, *Shoulder - Cut));
-				}
-				Over -= Cut;
-				if (Over > 0.0)
-				{
-					Edge.HalfWidth = static_cast<float>(std::max(static_cast<double>(MinHalf), Edge.HalfWidth - Over));
-				}
-			}
-		}
-
 		/** Eases width changes between roads that carry on into each other (RoadEdge::Taper) */
 		void AddTapers(RoadGraph& Graph, const NetworkOptions& Options)
 		{
@@ -1274,6 +853,31 @@ namespace georoads
 				}
 			}
 
+			// maxheight: "4.2", "4.2 m" or feet and inches ("14'6\""); "default", "none" and the like leave it untagged
+			float MaxHeight = 0.0f;
+			if (const std::string* Tag = Way.Tag("maxheight"))
+			{
+				const size_t Foot = Tag->find('\'');
+				float Value = 0.0f;
+				if (Foot != std::string::npos)
+				{
+					const std::string Feet = Tag->substr(0, Foot);
+					std::string Inches = Tag->substr(Foot + 1);
+					Inches.erase(std::remove(Inches.begin(), Inches.end(), '"'), Inches.end());
+					float F = 0.0f, I = 0.0f;
+					if (ParseNumber(&Feet, F))
+					{
+						ParseNumber(&Inches, I);
+						Value = F * 0.3048f + I * 0.0254f;
+					}
+				}
+				else
+				{
+					ParseNumber(Tag, Value);
+				}
+				MaxHeight = Value > 1.0f && Value < 10.0f ? Value * 100.0f : 0.0f;
+			}
+
 			// oneway=-1 runs against the way's drawing direction: turn it round so the points run the way traffic goes
 			std::vector<int64_t> WayNodes = Way.Nodes;
 			if (bReversed)
@@ -1332,8 +936,11 @@ namespace georoads
 					Edge.Highway = Highway;
 					Edge.Name = Name;
 					Edge.SpeedKmh = SpeedKmh;
+					Edge.MaxHeight = MaxHeight;
+					Edge.bNoLorries = Is(Way.Tag("hgv"), "no");
 					Edge.bBridge = bBridge;
 					Edge.bGallery = bGallery;
+					Edge.bCovered = Is(Tunnel, "building_passage") || Is(Way.Tag("covered"), "yes");
 					Edge.bTunnel = Tunnel && *Tunnel != "no" && !bGallery && *Tunnel != "building_passage";
 					Edge.bRoundabout = Is(Way.Tag("junction"), "roundabout") || Is(Way.Tag("junction"), "circular");
 					Edge.WayId = Way.Id;
@@ -1375,14 +982,25 @@ namespace georoads
 		if (Options.Land)
 		{
 			MeasureStreets(Out, *Options.Land, WidthTagged, Options);
+			// (and the loose ends again: streets are now as wide as the buildings round them leave, so a car park's entrance
+			// drawn 2 m short of a street whose kerb is now 5 m out is within reach, as it was not at the map's own width)
+			JoinLooseEnds(Out);
 		}
 		TidyTunnels(Out, Options.Log);
-		NarrowTwins(Out);
-		WidenRoundabouts(Out, Options.Log);
-		FairUnderground(Out, Options.Log);
+		// (what the map says is read; now every place is tagged, from the map as drawn, and then laid flat by its tags: to its
+		// template where it fits one, else as mapped. The heights come after, up and down only: Terrain)
+		const DualRoads Dual = FindCarriageways(Out, Options.Land, Options.Country.bDriveLeft);
+		TagPlaces(Out, Dual, Options.Log);
+		LayRoads(Out, Dual, Options.Country.bDriveLeft, Options.bAlign, Options.ParallelFor, Options.Log);
 		if (Options.bTapers)
 		{
 			AddTapers(Out, Options);
 		}
 	}
+}
+
+namespace georoads
+{
+	/** When this file was built (RoadsBuildStamp) */
+	const char* BuildStampRoadNetwork() { return __DATE__ " " __TIME__; }
 }

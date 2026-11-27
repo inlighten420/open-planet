@@ -214,7 +214,18 @@ action by name (`main.gd` `_do([...])`) rather than pretending to press a key.
 - **The road diagram:** `--dumproads=<file>` writes an area's roads as solved (heights, levels, bridges, tunnels, the
   elevation under each point) and quits; `python Tools/road_levels.py <file> <page.html>` makes a page of them by height,
   with a side view of any road clicked and a list of what looks wrong (levels too close, roads on top of each other, ends
-  short of a road, too steep, tilted junctions). `--roadsonly` draws only the roads in the game.
+  short of a road, too steep, tilted junctions). `--roadsonly` draws only the roads in the game, and only the roads are
+  solid (no ground, kerbs, buildings or tunnel tubes): a gap in the road lets the car through, logged as
+  `[Drive] fell through the road at ...`.
+- **The drivability score (the road on its own, ground ignored):** `--drivecheck` (headless) builds the area roads-only, scores
+  every road for every vehicle and quits: one `[Drive]` line (km drivable, faults per km: holes across the whole width, jolts,
+  launches, too steep incl. bridges and tunnels, leaning over 8%, bends under 10 m radius, under 4.5 m of headroom or the
+  road's `maxheight`) and every fault in `Saved/RoadReports/scan_*.csv` (Core/GeoWorld/RoadScan.cpp, `bRoadsOnly`).
+  Monaco and London repeat exactly from a fresh solve; Cape Town differs a little run to run (its stacks solve is stopped
+  by the clock). A solve read back from the store is rounded and scores a hair differently from the fresh one.
+- **The safety net (did a change alter anything?):** `python Tools/safety_net.py` (Monaco, 40 s; `london`, `capetown`,
+  `--all`; `--save` records the baseline). It solves afresh, then compares every log line and the solved roads byte for
+  byte with `Saved/SafetyNet`. A clean-up must come out "the same"; a change to the roads shows exactly which lines moved.
 - **The truth test (are the roads right?):** `powershell Tools/truth_areas.ps1` solves the roads of every area with LiDAR
   (Monaco, the Nordschleife, five English places) as if there were none (`--truth`), and `Tools/road_truth.py` scores them
   against the LiDAR: the height error by road class, the grade error, pieces too steep for their class, tilted junctions,
@@ -222,6 +233,30 @@ action by name (`main.gd` `_do([...])`) rather than pretending to press a key.
 - **1 m heights for a place in France or Monaco:** `python Tools/trackpack/ign_fetch.py <name> <lat> <lon> <km>` (IGN's
   RGE ALTI, on the UTM 32 grid the game's fine heights use), then `geotile dgm <Cache/heights/<name>.pmtiles> <folder>
   --cell=1 --credit="..."`. Germany's: `Tools/trackpack/rlp_fetch.py`.
+
+### The road passes, in order (Core/GeoWorld/Piece.cpp)
+
+1. **The network** (`GeoRoads`): RoadNetwork reads the map, RoadCarriageways pairs dual roads, RoadPlaces tags every
+   junction with its kind, RoadAlign lays streets as designed lines, RoadRamps shapes the ramps.
+2. **The heights**: RoadHeights solves the whole network (roads whose tarmac overlaps tied to one height), RoadStacks the
+   tunnels, bridges and levels. Solved once, stored in `Cache/roads`, read back after.
+3. **After the heights, on the final roads**: RoadMerge lays ramps and forks onto their road; RoadApart moves apart
+   sideways two roads that overlap at heights no vehicle fits between; RoadPlates builds T-junctions and crossroads as one
+   plate; RoadMeet lands side roads on main roads; RoadSeams joins to the piece next door.
+4. **The meshes** (`GeoMesh`): RoadMesh (junction areas, markings, and the stages the skin still reads) and RoadSkin (the
+   tarmac: one skin per level). RoadScan then drives every road and lists its faults.
+5. **Round the roads**: Buildings (cut away from the roads), TunnelShell (one shell per set of tunnel roads that join
+   underground), Vegetation, the ground.
+
+Shared by the passes: `GeoRoads/RoadGeometry.h` (the grid's cell key, a grid of road pieces, which way a road leaves a
+junction) and `GeoRoads/RoadRoom.h` (the room a road needs, each number named once, and `room::Between`, the one verdict
+on two roads at a place: clear, one surface, one over another, impossible). A pass that has to decide whose space a
+place is asks `room::Between`; it does not keep its own thresholds. Where that is not yet so is listed in RoadRoom.h and
+in `docs/CONSOLIDATION_PLAN.md`.
+
+Switches (`GEODRIVE_...` in the environment) are for readouts only (`MERGEWATCH`, `BUILDINGWATCH`, `CLEARWATCH`,
+`GROUNDWATCH`, `SKINWATCH`, `READYWATCH`, `STACKLOG`, `WATCH`, `DUMPTRIS`) and `NOSTORE`. A switch that keeps an old way
+"to compare" is deleted once the new way is the game's.
 
 ## 10. Building and packaging
 

@@ -10,18 +10,6 @@
 
 namespace georoads
 {
-	/** A ramp (a *_link road) the stacked roads' solve could not fit: steeper than its rule allows, or too close under or
-	 *  over another road. Excess: the height it is short by, summed along it (cm); At: the worst place; Other: the road it
-	 *  is too close to (-1: only too steep) */
-	struct StuckRoad
-	{
-		int32_t Edge = -1;
-		int32_t Other = -1;
-		double Excess = 0.0;
-		double Grade = 0.0;
-		Vec2 At;
-	};
-
 	struct HeightOptions
 	{
 		/** "Land" style: roads follow the land the way the real ones do, only short bumps from the height data are cut.
@@ -37,13 +25,23 @@ namespace georoads
 		/** Rounds of "solve, check the rules, tighten where they're broken" (1 = no rule rounds) */
 		int32_t RuleRounds = 1;
 
+		/** A place to follow through the solve (world cm): the log gives its nearest junction's height after each step (the road
+		 *  lab's GEODRIVE_WATCH=lat,lon) */
+		bool bWatch = false;
+		Vec2 Watch;
+
+		/** The most the stacked roads (bridges, tunnels, levels) may take to solve (s). A solve is stored and read back next
+		 *  time (Piece: Cache/roads), so it can take what a big interchange needs once */
+		double StackBudget = 4.0;
+
 		/** The host's job system (empty: plain threads) and log (empty: quiet) */
 		ParallelForFn ParallelFor;
 		LogFn Log;
-
-		/** Out (optional): the ramps the solve could not fit, for RerouteRamps */
-		std::vector<StuckRoad>* Stuck = nullptr;
 	};
+
+	/** When the road code was built (every source file that shapes the roads): a stored solve from another build is never
+	 *  used */
+	std::string RoadsBuildStamp();
 
 	/**
 	 *  Each road point is pulled towards its measured ground height (Data, cm) and, more strongly, kept on a smooth

@@ -33,6 +33,16 @@ namespace georoads
 		constexpr float ApartFadeStart = 25.0f;
 		constexpr float ApartFadeEnd = 100.0f;
 
+		/** However the roads round it pull, a road's surface leans across itself at most this much (a share: rise per run from its
+		 *  centreline): real slip roads bank up to about 5.5% (the AHN LiDAR at Knooppunt Lunetten, Tools/lidar_roads.py). Without it a
+		 *  ramp running beside the bigger road it joins, a few metres higher or lower, had its near edge pulled to that road's height
+		 *  all along it: half the ramp tipped 20 to 30% (Monaco's Tunnel Aureglia ramp). */
+		constexpr float MaxLean = 0.05f;
+		constexpr float LeanSlack = 3.0f;	// cm more, so a level road is never held to a knife edge
+		/** Into its own junctions a road's edge must meet the junction's surface, so the limit eases off over the last metres */
+		constexpr double LeanFreeStart = 200.0;
+		constexpr double LeanFreeEnd = 800.0;
+
 		/** How much a road class counts; squared, so a trunk road outweighs a side street ~16:1 */
 		float SurfaceClassWeight(const std::string& Highway)
 		{
@@ -126,7 +136,7 @@ namespace georoads
 		return Found != Grid.end() ? &Found->second : nullptr;
 	}
 
-	float RoadSurface::OwnHeight(const Vec2& Point, int32_t Owner) const
+	float RoadSurface::OwnHeight(const Vec2& Point, int32_t Owner, double* Across) const
 	{
 		if (Owner < 0)
 		{
@@ -154,12 +164,17 @@ namespace georoads
 				}
 			}
 		}
+		if (Across)
+		{
+			*Across = BestDistance < std::numeric_limits<double>::max() ? std::sqrt(BestDistance) : 0.0;
+		}
 		return Best;
 	}
 
 	float RoadSurface::Height(const Vec2& Point, int32_t Owner) const
 	{
-		const float Own = OwnHeight(Point, Owner);
+		double Across = 0.0;
+		const float Own = OwnHeight(Point, Owner, &Across);
 		const std::vector<int32_t>* Nearby = Near(Point);
 		if (!Nearby)
 		{
@@ -225,6 +240,22 @@ namespace georoads
 			Sum += W * SegmentHeight;
 			Total += W;
 		}
-		return static_cast<float>(Sum / Total);
+		const float Blended = static_cast<float>(Sum / Total);
+		if (Owner < 0 || Owner >= static_cast<int32_t>(EdgeNodes.size()))
+		{
+			return Blended;	// (a junction filler is the meeting itself: it bends to every road in it)
+		}
+		// a road leans across itself no more than MaxLean, except into its own junctions
+		double ToEnd = std::numeric_limits<double>::max();
+		for (const int32_t Node : OwnNodes)
+		{
+			if (Node >= 0 && Node < static_cast<int32_t>(NodePositions.size()))
+			{
+				ToEnd = std::min(ToEnd, Distance(NodePositions[Node], Point));
+			}
+		}
+		const float Hold = SmoothStepF(static_cast<float>(LeanFreeStart), static_cast<float>(LeanFreeEnd), static_cast<float>(ToEnd));
+		const float Allowed = MaxLean * static_cast<float>(Across) + LeanSlack;
+		return LerpF(Blended, std::clamp(Blended, Own - Allowed, Own + Allowed), Hold);
 	}
 }

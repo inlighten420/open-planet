@@ -163,6 +163,26 @@ namespace geomesh
 		};
 
 		/** Joins the road pieces into chains */
+		/** The junctions with a recipe for their lines (the owner, 2026-11-22: "different algorithms for ... intersections and
+		 *  circles"): a T-junction or crossroads built to its template, and a roundabout's ring */
+		bool HasRecipe(const RoadNode& N)
+		{
+			return N.Place == georoads::PlaceKind::Roundabout
+				|| (N.bBuilt && (N.Place == georoads::PlaceKind::TJunction || N.Place == georoads::PlaceKind::Crossroads));
+		}
+
+		/** Does a road give way where it meets such a junction? At a T-junction or crossroads, the template's word; into a ring,
+		 *  every road but the ring. The roads that do not are the road through: one chain across it, its lines carried on */
+		bool GivesWayAt(const georoads::RoadGraph& Graph, int32_t EdgeIndex, int32_t Node)
+		{
+			const RoadEdge& E = Graph.Edges[size_t(EdgeIndex)];
+			if (Graph.Nodes[size_t(Node)].Place == georoads::PlaceKind::Roundabout)
+			{
+				return !E.bRoundabout;
+			}
+			return E.EndNode == Node ? E.bGivesWayAtEnd : E.bGivesWayAtStart;
+		}
+
 		std::vector<Chain> BuildChains(const georoads::RoadGraph& Graph)
 		{
 			std::vector<uint8_t> Used(Graph.Edges.size(), 0);
@@ -193,7 +213,10 @@ namespace geomesh
 					}
 					const bool bForward = Graph.Edges[Candidate].StartNode == Node;
 					const double Dot = georoads::Dot(Heading, Direction(Candidate, bForward));
-					const bool bOk = N.Edges.size() == 2 ? Dot > 0.5 : (Dot > 0.82 && SameRoad(Graph.Edges[FromEdge], Graph.Edges[Candidate]));
+					// (at a junction with a recipe: the roads that do not give way are the road through, one chain across it whatever
+					// their names, its lines carried across the junction; on a roundabout, the ring)
+					const bool bThrough = HasRecipe(N) && !GivesWayAt(Graph, FromEdge, Node) && !GivesWayAt(Graph, Candidate, Node);
+					const bool bOk = N.Edges.size() == 2 ? Dot > 0.5 : bThrough ? Dot > 0.5 : (Dot > 0.82 && SameRoad(Graph.Edges[FromEdge], Graph.Edges[Candidate]));
 					if (bOk && Dot > BestDot)
 					{
 						Best = Candidate;
@@ -516,7 +539,91 @@ namespace geomesh
 		const Context Ctx{ Graph, Options.bUK };
 		const bool bUK = Options.bUK;
 
-		// --- where smaller roads meet bigger ones: a stop line, and a short no overtaking line before it ---
+		// --- where a road's lines end at a junction (the recipe for T-junctions and crossroads, the owner 2026-11-22: a
+		// recipe per kind of junction): at the mouth of the plate it is built onto, the junction's surface as built now, not
+		// the old kerb-return trim (2 m off it typically, running onto the plate or short of it). Elsewhere the old trim. A
+		// road that lies wholly inside a plate (a short link between two junctions on one plate) is the plate's: no lines ---
+		auto InsidePlate = [&Graph](int32_t EdgeIndex)
+		{
+			const RoadEdge& E = Graph.Edges[size_t(EdgeIndex)];
+			return E.PlateAtStart >= 0 && E.PlateAtStart == E.PlateAtEnd && E.MouthAtStart >= 1.0e8f;
+		};
+		// (a road that gives way at a T-junction or crossroads built to its template: its lines run on to where it meets the
+		// tarmac of the roads through, where the give way line belongs, not only to the plate's mouth, which is back where
+		// the corners begin: the line stood metres short of the road it gives way to, 2026-11-22)
+		std::vector<double> MeetsAt(Graph.Edges.size() * 2, -1.0);
+		{
+			auto SegmentDistance = [](const Vec2& Q, const Vec2& A, const Vec2& B)
+			{
+				const Vec2 AB = B - A;
+				const double Length2 = AB.SizeSquared();
+				const double T = Length2 > 1.0 ? std::clamp(georoads::Dot(Q - A, AB) / Length2, 0.0, 1.0) : 0.0;
+				return georoads::Distance(A + AB * T, Q);
+			};
+			for (int32_t NodeIndex = 0; NodeIndex < static_cast<int32_t>(Graph.Nodes.size()); ++NodeIndex)
+			{
+				const RoadNode& Node = Graph.Nodes[size_t(NodeIndex)];
+				if (!HasRecipe(Node))
+				{
+					continue;
+				}
+				for (const int32_t EdgeIndex : Node.Edges)
+				{
+					const RoadEdge& E = Graph.Edges[size_t(EdgeIndex)];
+					const bool bAtEnd = E.EndNode == NodeIndex;
+					if (!GivesWayAt(Graph, EdgeIndex, NodeIndex) || E.Points.size() < 2)
+					{
+						continue;
+					}
+					std::vector<Vec2> Walk(E.Points);
+					if (bAtEnd)
+					{
+						std::reverse(Walk.begin(), Walk.end());
+					}
+					// walking out from the node, the first point clear of every other road's tarmac here (and 20 cm)
+					double Walked = 0.0, Found = -1.0;
+					for (size_t i = 0; i + 1 < Walk.size() && Found < 0.0 && Walked < 4000.0; ++i)
+					{
+						const double Length = georoads::Distance(Walk[i], Walk[i + 1]);
+						for (double T = 0.0; T < Length && Found < 0.0; T += 25.0)
+						{
+							const Vec2 Q = Walk[i] + (Walk[i + 1] - Walk[i]) * (T / Length);
+							bool bOn = false;
+							for (const int32_t Other : Node.Edges)
+							{
+								const RoadEdge& O = Graph.Edges[size_t(Other)];
+								for (size_t k = 0; Other != EdgeIndex && !bOn && k + 1 < O.Points.size(); ++k)
+								{
+									bOn = SegmentDistance(Q, O.Points[k], O.Points[k + 1]) < O.HalfWidth + 20.0;
+								}
+							}
+							Found = bOn ? -1.0 : Walked + T;
+						}
+						Walked += Length;
+					}
+					if (Found > 0.0 && Found + 100.0 < EdgeLength(E) * 0.5)
+					{
+						MeetsAt[size_t(EdgeIndex) * 2 + (bAtEnd ? 1 : 0)] = Found;
+					}
+				}
+			}
+		}
+		auto EndAt = [&](int32_t EdgeIndex, bool bAtEnd)
+		{
+			const double Meets = MeetsAt[size_t(EdgeIndex) * 2 + (bAtEnd ? 1 : 0)];
+			if (Meets > 0.0)
+			{
+				return Meets;
+			}
+			const RoadEdge& E = Graph.Edges[size_t(EdgeIndex)];
+			const int32_t Plate = bAtEnd ? E.PlateAtEnd : E.PlateAtStart;
+			const float Mouth = bAtEnd ? E.MouthAtEnd : E.MouthAtStart;
+			return Plate >= 0 && Mouth < 1.0e8f ? double(Mouth) : bAtEnd ? EndTrim[size_t(EdgeIndex)] : StartTrim[size_t(EdgeIndex)];
+		};
+
+		// --- where smaller roads meet bigger ones: a stop line, and a short no overtaking line before it. At a T-junction or
+		// crossroads built to its template, on the road the template says gives way, whatever its size (by size alone two
+		// streets of one class met with no line at all: 9 in 10 of those missing, 2026-11-22) ---
 		struct Stop { int32_t Edge; bool bAtEnd; double At; };
 		std::vector<Stop> Stops;
 		std::vector<std::vector<Range>> ApproachLines(Graph.Edges.size());	// per edge: ranges along the edge (cm from its first point) of solid centre line
@@ -532,19 +639,23 @@ namespace geomesh
 			{
 				Top = std::max(Top, Ctx.Design(Graph.Edges[EdgeIndex]).Rank);
 			}
+			const bool bTemplate = HasRecipe(Node);
 			for (const int32_t EdgeIndex : Node.Edges)
 			{
 				const RoadEdge& Edge = Graph.Edges[EdgeIndex];
 				const bool bAtEnd = Edge.EndNode == NodeIndex;
-				// smaller than the biggest road here, surfaced, and bringing traffic into the junction
-				if (Ctx.Design(Edge).Rank >= Top || Edge.Kind == georoads::Surface::Loose || Edge.bBridge || (Edge.bOneway && !bAtEnd) || Edge.HalfWidth < 150.0f)
+				// gives way here (the template's word, else smaller than the biggest road here), surfaced, and bringing traffic
+				// into the junction
+				const bool bGivesWay = bTemplate ? GivesWayAt(Graph, EdgeIndex, NodeIndex) : Ctx.Design(Edge).Rank < Top;
+				if (!bGivesWay || InsidePlate(EdgeIndex) || Edge.Kind == georoads::Surface::Loose || Edge.bBridge || (Edge.bOneway && !bAtEnd) || Edge.HalfWidth < 150.0f)
 				{
 					continue;
 				}
-				// just short of the junction surface; the dividing line before it turns solid for the last 12 m (rural)
-				// or 9 m (town)
+				// just short of the junction surface (on a plate: just outside its mouth); the dividing line before it turns
+				// solid for the last 12 m (rural) or 9 m (town)
 				const double Length = EdgeLength(Edge);
-				const double Back = (bAtEnd ? EndTrim[EdgeIndex] : StartTrim[EdgeIndex]) + 150.0;
+				const int32_t Plate = bAtEnd ? Edge.PlateAtEnd : Edge.PlateAtStart;
+				const double Back = EndAt(EdgeIndex, bAtEnd) + (Plate >= 0 ? 40.0 : 150.0);
 				if (Back + 100.0 > Length)
 				{
 					continue;
@@ -559,6 +670,126 @@ namespace geomesh
 					ApproachLines[EdgeIndex].push_back({ bAtEnd ? std::max(0.0, At - Run) : At, bAtEnd ? At : std::min(Length, At + Run) });
 				}
 			}
+		}
+
+		// --- the census of junctions for the lines, a readout only (the owner, 2026-11-22: "multiple algorithms for laying out
+		// the lines ... intersections and circles are going to be a bit more tricky"). Per kind of junction (Node.Place): how
+		// many, how many roads come into them, and against the plate each is built on: where the lines stop now (the old
+		// trim) beside where the plate's mouth is; and whether the stop line goes on the road the junction's template says
+		// gives way. Changes nothing. ---
+		if (Options.Log)
+		{
+			constexpr int32_t NumKinds = 13;
+			const char* Names[NumKinds] = { "none (a road's end or carrying on)", "T-junction", "crossroads", "roundabout", "off-ramp",
+				"on-ramp", "onto a dual road", "dual road's end", "fork", "slip lane", "no road through", "levels meet", "busy (5+)" };
+			struct Count
+			{
+				int32_t Nodes = 0, Built = 0, Ends = 0, OnPlate = 0, IntoPlate = 0, Short = 0, Wild = 0, StopAgree = 0, StopRankOnly = 0, StopGivesWayOnly = 0;
+				int32_t MissSameSize = 0, MissShort = 0, MissNarrow = 0, MissOther = 0;
+				std::vector<double> Off;
+			};
+			Count Counts[NumKinds];
+			std::vector<uint8_t> StopAt(Graph.Edges.size() * 2, 0);
+			for (const Stop& S : Stops)
+			{
+				StopAt[size_t(S.Edge) * 2 + (S.bAtEnd ? 1 : 0)] = 1;
+			}
+			for (int32_t NodeIndex = 0; NodeIndex < static_cast<int32_t>(Graph.Nodes.size()); ++NodeIndex)
+			{
+				const RoadNode& Node = Graph.Nodes[NodeIndex];
+				const int32_t K = std::min(int32_t(Node.Place), NumKinds - 1);
+				if (Node.Place == georoads::PlaceKind::None && Node.Edges.size() < 3)
+				{
+					continue;
+				}
+				Count& C = Counts[K];
+				++C.Nodes;
+				C.Built += Node.bBuilt ? 1 : 0;
+				for (const int32_t EdgeIndex : Node.Edges)
+				{
+					const RoadEdge& Edge = Graph.Edges[EdgeIndex];
+					if (Edge.Kind == georoads::Surface::Loose || Edge.Highway == "raceway")
+					{
+						continue;
+					}
+					const bool bAtEnd = Edge.EndNode == NodeIndex;
+					++C.Ends;
+					const int32_t Plate = bAtEnd ? Edge.PlateAtEnd : Edge.PlateAtStart;
+					if (Plate >= 0)
+					{
+						++C.OnPlate;
+						const double Mouth = bAtEnd ? Edge.MouthAtEnd : Edge.MouthAtStart;
+						const double Trim = Node.Edges.size() == 2 ? 0.0 : EndAt(EdgeIndex, bAtEnd);
+						C.IntoPlate += Trim < Mouth - 50.0 ? 1 : 0;
+						C.Short += Trim > Mouth + 200.0 ? 1 : 0;
+						C.Wild += std::abs(Trim - Mouth) > 5000.0 ? 1 : 0;	// (over 50 m apart: one of the two is no measure)
+						C.Off.push_back(std::abs(Trim - Mouth));
+					}
+					const bool bStop = StopAt[size_t(EdgeIndex) * 2 + (bAtEnd ? 1 : 0)] != 0;
+					const bool bGives = HasRecipe(Node) ? GivesWayAt(Graph, EdgeIndex, NodeIndex) && !(Edge.bOneway && !bAtEnd)
+						: (bAtEnd ? Edge.bGivesWayAtEnd : Edge.bGivesWayAtStart);
+					C.StopAgree += bStop && bGives ? 1 : 0;
+					C.StopRankOnly += bStop && !bGives ? 1 : 0;
+					C.StopGivesWayOnly += !bStop && bGives ? 1 : 0;
+					if (!bStop && bGives)
+					{
+						int32_t Top = 0;
+						for (const int32_t Other : Node.Edges)
+						{
+							Top = std::max(Top, Ctx.Design(Graph.Edges[Other]).Rank);
+						}
+						const double Back = EndAt(EdgeIndex, bAtEnd) + 40.0;
+						(InsidePlate(EdgeIndex) ? C.MissOther : Ctx.Design(Edge).Rank >= Top && !Node.bBuilt ? C.MissSameSize : Edge.HalfWidth < 150.0f ? C.MissNarrow
+							: Back + 100.0 > EdgeLength(Edge) ? C.MissShort : C.MissOther) += 1;
+					}
+				}
+			}
+			double Ring = 0.0, Ramps = 0.0;
+			for (const RoadEdge& Edge : Graph.Edges)
+			{
+				Ring += Edge.bRoundabout ? EdgeLength(Edge) / 100.0 : 0.0;
+				Ramps += Edge.Role == georoads::RoadRole::Ramp || Edge.Role == georoads::RoadRole::SlipLane ? EdgeLength(Edge) / 100.0 : 0.0;
+			}
+			for (int32_t K = 0; K < NumKinds; ++K)
+			{
+				Count& C = Counts[K];
+				if (C.Nodes == 0)
+				{
+					continue;
+				}
+				std::sort(C.Off.begin(), C.Off.end());
+				const double Median = C.Off.empty() ? 0.0 : C.Off[C.Off.size() / 2];
+				Options.Log(georoads::Format("[MarkingJoins] %s: %d junctions (%d built to their template), %d roads in; %d on a plate: lines "
+					"run into the plate at %d, stop over 2 m short of it at %d, %.1f m off its mouth typically (over 50 m off at %d); stop line where the "
+					"recipe says give way %d, by size only %d, missing %d (as big as the road through %d, too short %d, too narrow %d, other %d)",
+					Names[K], C.Nodes, C.Built, C.Ends, C.OnPlate, C.IntoPlate, C.Short, Median / 100.0, C.Wild,
+					C.StopAgree, C.StopRankOnly, C.StopGivesWayOnly, C.MissSameSize, C.MissShort, C.MissNarrow, C.MissOther));
+			}
+			int32_t Meets = 0, Givers = 0;
+			double MeetsPast = 0.0;
+			for (int32_t E = 0; E < static_cast<int32_t>(Graph.Edges.size()); ++E)
+			{
+				for (int32_t End = 0; End < 2; ++End)
+				{
+					const RoadEdge& Edge = Graph.Edges[size_t(E)];
+					const int32_t Node = End ? Edge.EndNode : Edge.StartNode;
+					if (Node < 0 || !HasRecipe(Graph.Nodes[size_t(Node)]) || Graph.Nodes[size_t(Node)].Edges.size() < 3 || !GivesWayAt(Graph, E, Node))
+					{
+						continue;
+					}
+					++Givers;
+					const double M = MeetsAt[size_t(E) * 2 + size_t(End)];
+					if (M > 0.0)
+					{
+						++Meets;
+						const int32_t Plate = End ? Edge.PlateAtEnd : Edge.PlateAtStart;
+						MeetsPast += Plate >= 0 ? double(End ? Edge.MouthAtEnd : Edge.MouthAtStart) - M : 0.0;
+					}
+				}
+			}
+			Options.Log(georoads::Format("[MarkingJoins] roads giving way at a template's junction: %d, their lines run on to the road through at %d "
+				"(on average %.1f m past the plate's mouth)", Givers, Meets, Meets > 0 ? MeetsPast / Meets / 100.0 : 0.0));
+			Options.Log(georoads::Format("[MarkingJoins] roundabout rings %.0f m, ramps and slip lanes %.0f m; drawn today as plain roads", Ring, Ramps));
 		}
 
 		// --- lines along the roads: each chain into its own meshes, joined in chain order (the same every time) ---
@@ -631,21 +862,81 @@ namespace geomesh
 			for (const Chain::Piece& Piece : C.Pieces)
 			{
 				const RoadEdge& Edge = Graph.Edges[Piece.Edge];
-				if (Edge.Kind == georoads::Surface::Loose || Edge.Highway == "raceway")
+				if (Edge.Kind == georoads::Surface::Loose || Edge.Highway == "raceway" || InsidePlate(Piece.Edge))
 				{
-					continue;	// (a race track: no road's lines down it)
+					continue;	// (a race track: no road's lines down it; a link inside a plate: the junction's)
 				}
 				// the stretch outside the junction surfaces at its ends, along the chain; where the road simply carries on
 				// into the next piece (two roads at the node) the lines run straight across
 				const int32_t FirstNode = Piece.bForward ? Edge.StartNode : Edge.EndNode, LastNode = Piece.bForward ? Edge.EndNode : Edge.StartNode;
 				const bool bCarriesOnFirst = Graph.Nodes[FirstNode].Edges.size() == 2, bCarriesOnLast = Graph.Nodes[LastNode].Edges.size() == 2;
-				const double TrimFirst = bCarriesOnFirst ? 0.0 : (Piece.bForward ? StartTrim[Piece.Edge] : EndTrim[Piece.Edge]);
-				const double TrimLast = bCarriesOnLast ? 0.0 : (Piece.bForward ? EndTrim[Piece.Edge] : StartTrim[Piece.Edge]);
-				const double S0 = Piece.Start + TrimFirst, S1 = Piece.End - TrimLast;
+				const double TrimFirst = bCarriesOnFirst ? 0.0 : EndAt(Piece.Edge, !Piece.bForward);
+				const double TrimLast = bCarriesOnLast ? 0.0 : EndAt(Piece.Edge, Piece.bForward);
+				double S0 = Piece.Start + TrimFirst, S1 = Piece.End - TrimLast;
+				// the road through a T-junction or crossroads built to its template (the chain carries on across it): its centre and
+				// lane lines run on across; each edge line stops at the mouth only on the side a road joins from, and runs on along
+				// the other (S0L/S1L the chain's left edge, S0R/S1R its right)
+				double S0L = S0, S1L = S1, S0R = S0, S1R = S1;
+				{
+					const size_t PieceIndex = size_t(&Piece - C.Pieces.data());
+					auto Away = [&](int32_t EdgeIndex, int32_t Node)
+					{
+						// (the way a road leaves a node, from the node to its point 5 m or more away)
+						const RoadEdge& R = Graph.Edges[size_t(EdgeIndex)];
+						const Vec2 From = Graph.Nodes[size_t(Node)].Position;
+						const bool bFromStart = R.StartNode == Node;
+						for (size_t k = 1; k < R.Points.size(); ++k)
+						{
+							const Vec2& Q = R.Points[bFromStart ? k : R.Points.size() - 1 - k];
+							if (georoads::Distance(Q, From) >= 500.0 || k + 1 == R.Points.size())
+							{
+								return (Q - From).Normal();
+							}
+						}
+						return Vec2(1.0, 0.0);
+					};
+					for (int32_t End = 0; End < 2; ++End)
+					{
+						const int32_t Node = End == 0 ? FirstNode : LastNode;
+						const RoadNode& N = Graph.Nodes[size_t(Node)];
+						const bool bChainOn = End == 0 ? PieceIndex > 0 : PieceIndex + 1 < C.Pieces.size();
+						if (!bChainOn || N.Edges.size() < 3 || !HasRecipe(N) || GivesWayAt(Graph, Piece.Edge, Node))
+						{
+							continue;
+						}
+						const int32_t Neighbour = C.Pieces[End == 0 ? PieceIndex - 1 : PieceIndex + 1].Edge;
+						// the chain's way at the node, and its left
+						const Vec2 Heading = End == 0 ? Away(Piece.Edge, Node) : Away(Piece.Edge, Node) * -1.0;
+						const Vec2 Left(Heading.Y, -Heading.X);
+						bool bJoinLeft = false, bJoinRight = false;
+						for (const int32_t Other : N.Edges)
+						{
+							if (Other == Piece.Edge || Other == Neighbour)
+							{
+								continue;
+							}
+							(georoads::Dot(Away(Other, Node), Left) > 0.0 ? bJoinLeft : bJoinRight) = true;
+						}
+						const double Trim = End == 0 ? TrimFirst : TrimLast;
+						if (End == 0)
+						{
+							S0 = Piece.Start;
+							S0L = bJoinLeft ? Piece.Start + Trim : Piece.Start;
+							S0R = bJoinRight ? Piece.Start + Trim : Piece.Start;
+						}
+						else
+						{
+							S1 = Piece.End;
+							S1L = bJoinLeft ? Piece.End - Trim : Piece.End;
+							S1R = bJoinRight ? Piece.End - Trim : Piece.End;
+						}
+					}
+				}
 				if (S1 - S0 < 100.0)
 				{
 					continue;
 				}
+				auto EdgeSpan = [&](bool bChainLeft) { return bChainLeft ? Range{ S0L, S1L } : Range{ S0R, S1R }; };
 
 				const bool bRural = Ctx.IsRural(Edge);
 				const float Width = Edge.HalfWidth * 2.0f;
@@ -675,9 +966,10 @@ namespace geomesh
 				auto ShoulderSpan = [&](bool bChainLeft)
 				{
 					Range Span{ 1.0, 0.0 };
-					for (double S = S0; S < S1 + 200.0; S += 200.0)
+					const Range Edges = EdgeSpan(bChainLeft);
+					for (double S = Edges.X; S < Edges.Y + 200.0; S += 200.0)
 					{
-						const double At = std::min(S, S1);	// always ending exactly at S1
+						const double At = std::min(S, Edges.Y);	// always ending exactly at the edge's end
 						const double Along = bForward ? At - PieceStart : PieceLength - (At - PieceStart);
 						const bool bEdgeLeft = bChainLeft == bForward;
 						const float Shoulder = bEdgeLeft ? Edge.ShoulderLeftAt(Along, PieceLength) : Edge.ShoulderRightAt(Along, PieceLength);
@@ -695,6 +987,36 @@ namespace geomesh
 				for (const Range& R : ApproachLines[Piece.Edge])
 				{
 					Approaches.push_back({ Piece.bForward ? Piece.Start + R.X : Piece.End - R.Y, Piece.bForward ? Piece.Start + R.Y : Piece.End - R.X });
+				}
+
+				if (!Edge.bOneway && Edge.Median > 0.0f)
+				{
+					// a dual carriageway built as one road: each half's lines as a one-way road's, back to back across the median
+					// (a solid line along each side of it, white; North America's yellow), the lanes each way beside it
+					const double Middle = Edge.Median * 0.5;
+					auto& MedianLines = Options.bYellowCentre ? LocalYellow : LocalWhite;
+					Paint.Line(MedianLines, S0, S1, Middle + LineWidth, LineWidth);
+					Paint.Line(MedianLines, S0, S1, -(Middle + LineWidth), LineWidth);
+					const Range LeftSpan = ShoulderSpan(true), RightSpan = ShoulderSpan(false);
+					auto& EdgeLines = bUK || Options.bYellowCentre ? LocalWhite : LocalYellow;
+					if (LeftSpan.X < LeftSpan.Y)
+					{
+						Paint.Line(EdgeLines, LeftSpan.X, LeftSpan.Y, LeftEdge - LineWidth, LineWidth);
+					}
+					if (RightSpan.X < RightSpan.Y)
+					{
+						Paint.Line(EdgeLines, RightSpan.X, RightSpan.Y, RightEdge + LineWidth, LineWidth);
+					}
+					const int32_t PerSide = std::max(1, Edge.Lanes / 2);
+					for (const double Side : { 1.0, -1.0 })
+					{
+						const double Lane = ((Side > 0.0 ? LeftEdge : -RightEdge) - Middle) / PerSide;
+						for (int32_t l = 1; l < PerSide; ++l)
+						{
+							Paint.Line(LocalWhite, S0, S1, Side * (Middle + l * Lane), LineWidth, bRural ? 200.0 : 150.0, bRural ? 400.0 : 300.0);
+						}
+					}
+					continue;
 				}
 
 				if (bUK)
@@ -736,8 +1058,8 @@ namespace geomesh
 						}
 						if (bEdgeLines)
 						{
-							Paint.Line(LocalWhite, S0, S1, LeftEdge - EdgeWidth, EdgeWidth);
-							Paint.Line(LocalWhite, S0, S1, RightEdge + EdgeWidth, EdgeWidth);
+							Paint.Line(LocalWhite, S0L, S1L, LeftEdge - EdgeWidth, EdgeWidth);
+							Paint.Line(LocalWhite, S0R, S1R, RightEdge + EdgeWidth, EdgeWidth);
 						}
 						const int32_t PerSide = Edge.Lanes / 2;
 						const double Lane = Travelled / std::max(Edge.Lanes, 1);
@@ -755,11 +1077,13 @@ namespace geomesh
 						const bool bDivided = bMotorway || georoads::StartsWith(Edge.Highway, "trunk") || georoads::StartsWith(Edge.Highway, "primary");
 						if (bEdgeLines)
 						{
-							Paint.Line(LocalWhite, S0, S1, DriverLeft - Inward * EdgeWidth, EdgeWidth);
+							const Range Span = EdgeSpan(Piece.bForward);
+							Paint.Line(LocalWhite, Span.X, Span.Y, DriverLeft - Inward * EdgeWidth, EdgeWidth);
 						}
 						if (bDivided && !georoads::EndsWith(Edge.Highway, "_link"))
 						{
-							Paint.Line(LocalWhite, S0, S1, DriverRight + Inward * LineWidth, bMotorway ? 20.0f : LineWidth);
+							const Range Span = EdgeSpan(!Piece.bForward);
+							Paint.Line(LocalWhite, Span.X, Span.Y, DriverRight + Inward * LineWidth, bMotorway ? 20.0f : LineWidth);
 						}
 						const double Lane = Travelled / std::max(Edge.Lanes, 1);
 						for (int32_t l = 1; l < Edge.Lanes; ++l)
@@ -822,7 +1146,7 @@ namespace geomesh
 					const double DriverRight = bOutsideLeft ? RightEdge : LeftEdge;
 					const double Inward = bOutsideLeft ? 1.0 : -1.0;	// from the outside towards the median, along the chain's left
 					const bool bDivided = georoads::StartsWith(Edge.Highway, "motorway") || georoads::StartsWith(Edge.Highway, "trunk") || georoads::StartsWith(Edge.Highway, "primary");
-					const Range DriverLeftSpan = Edge.Highway == "motorway" ? Range{ S0, S1 } : ShoulderSpan(bOutsideLeft);
+					const Range DriverLeftSpan = Edge.Highway == "motorway" ? EdgeSpan(bOutsideLeft) : ShoulderSpan(bOutsideLeft);
 					// (North America: the outside edge, the driver's right, white; the left edge, by the median, yellow on every
 					// one-way road)
 					if (DriverLeftSpan.X < DriverLeftSpan.Y)
@@ -831,7 +1155,8 @@ namespace geomesh
 					}
 					if ((bDivided && !georoads::EndsWith(Edge.Highway, "_link")) || Options.bYellowCentre)
 					{
-						Paint.Line(Options.bYellowCentre ? LocalYellow : LocalWhite, S0, S1, DriverRight + Inward * LineWidth, LineWidth);
+						const Range Span = EdgeSpan(!bOutsideLeft);
+						Paint.Line(Options.bYellowCentre ? LocalYellow : LocalWhite, Span.X, Span.Y, DriverRight + Inward * LineWidth, LineWidth);
 					}
 					if (Edge.Lanes >= 2)
 					{

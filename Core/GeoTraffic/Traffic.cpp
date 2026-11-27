@@ -172,7 +172,7 @@ namespace geotraffic
 		const float LeftShoulder = bForward ? Edge.ShoulderLeft : Edge.ShoulderRight;
 		const float RightShoulder = bForward ? Edge.ShoulderRight : Edge.ShoulderLeft;
 		const float TravelLeft = Edge.HalfWidth - LeftShoulder, TravelRight = Edge.HalfWidth - RightShoulder;
-		const float LaneWidth = (TravelLeft + TravelRight) / float(std::max(Edge.Lanes, 1));
+		const float LaneWidth = (TravelLeft + TravelRight - Edge.Median) / float(std::max(Edge.Lanes, 1));	// (none in a median)
 		const float Offset = std::max(0.0f, (bDriveLeft ? TravelLeft : TravelRight) - LaneWidth * 0.5f);
 
 		// at its far end: a smaller road meeting a bigger one gives way

@@ -11,6 +11,7 @@
 #include "Mesh.h"
 #include "GeoRoads/Projection.h"
 
+#include <functional>
 #include <vector>
 
 namespace geoground
@@ -27,6 +28,15 @@ namespace geoground
 
 		/** How far below the raster's heights it sits (cm): where it meets the built ground, that one is on top */
 		float Sink = 1500.0f;
+
+		/** The lowest the built ground and its roads get in a box (the drive's frame, cm); false where none is built. The
+		 *  horizon overlaps the built ground by a few hundred metres round each hole, sunk by Sink under a 120 m raster.
+		 *  That is enough on flat land. In Monaco a road in a cutting was 8 m under the height data on a cliff the raster
+		 *  smooths away, and the horizon stood 1.3 m over the road until the next piece of the world was built, some 40 s:
+		 *  "a land spawned on top of the road" (the owner, 2026-11-21). With this each of its points is at most the lowest
+		 *  built ground or road within a square and a half of it, less BuiltClear: nowhere above what is built. */
+		std::function<bool(const Box2&, float&)> BuiltLowest;
+		float BuiltClear = 300.0f;
 	};
 
 	/** The horizon round a point, from a raster that covers it (Projection: the drive's) */

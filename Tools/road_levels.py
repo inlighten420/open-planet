@@ -20,6 +20,13 @@ from collections import defaultdict
 
 CLEARANCE = 6.5  # metres one level must clear another by (the game's BridgeClearance)
 NEAR_END = 3.0  # metres: a road's loose end this close to another road it doesn't join
+MERGE_LEVEL = 1.0  # metres: where two roads that share a junction have their lanes overlapping near it (a slip road merging, an off-ramp
+#                   joining), their surfaces differ by at most this in height, or the one surface tilts across them
+MERGE_REACH = 45.0  # metres from the shared junction (as RoadHeights.cpp's ForkReach)
+KINK = 8.0  # % a road's slope may change across a junction where it carries on straight (a crest or a dip a driver feels)
+SPAN_GRADE = 12  # % the game gives a bridge, a tunnel or a ramp between levels at least, whatever its class (RoadStacks.cpp SpanGrade)
+MERGE_ZONE = 30.0  # metres: two roads that share a junction run along each other this far from it (a slip road, an exit, a car park's
+#                    entrance before it splits off): that is a merge or exit zone, drawn as one surface, not two roads on top of each other
 BURIED = 5.0  # metres under the ground for a road that isn't a tunnel
 FLYING = 8.0  # metres over the ground for a road that isn't a bridge
 JOIN_STEP = 0.5  # metres between a road's end and its junction's height
@@ -176,11 +183,15 @@ def find_problems(roads, junctions):
                             stacks[pair] += overlap
                             stack_at.setdefault(pair, [A[0], A[1], dz])
     by_id = {r["id"]: r for r in roads}
+    junction_xy = {j["id"]: j["xy"] for j in junctions}
     for pair, length in sorted(stacks.items(), key=lambda kv: -kv[1]):
         if length < 5:
             continue
         r1, r2 = by_id[pair[0]], by_id[pair[1]]
         x, y, dz = stack_at[pair]
+        shared = {r1["from"], r1["to"]} & {r2["from"], r2["to"]}
+        if any(math.hypot(x - junction_xy[n][0], y - junction_xy[n][1]) <= MERGE_ZONE for n in shared):
+            continue
         out.append({"kind": "on top of each other", "at": [x, y], "roads": list(pair),
                     "text": f"{label(r1)} and {label(r2)}: {length:.0f} m along one line, {dz:.1f} m apart in height"})
 
@@ -233,17 +244,20 @@ def find_problems(roads, junctions):
     # 6. too steep for its class (a piece 5 m or longer: a node's rounding doesn't count), tunnels and bridges too
     for r in roads:
         cls = r["highway"].replace("_link", "")
+        limit = MAX_GRADE.get(cls, 20)
+        if r["bridge"] or r["tunnel"] or r["layer"] != 0:
+            limit = max(limit, SPAN_GRADE)  # (a span may climb at least this steeply: a ramp between levels in a town is steeper than a road in the open)
         worst = None
         for i in range(len(r["xy"]) - 1):
             run = math.hypot(r["xy"][i + 1][0] - r["xy"][i][0], r["xy"][i + 1][1] - r["xy"][i][1])
             if run < 5.0:
                 continue
             grade = abs(r["z"][i + 1] - r["z"][i]) / run * 100
-            if grade > MAX_GRADE.get(cls, 20) + 2 and (worst is None or grade > worst[0]):
+            if grade > limit + 2 and (worst is None or grade > worst[0]):
                 worst = (grade, i, run)
         if worst:
             out.append({"kind": "too steep", "at": list(r["xy"][worst[1]]), "roads": [r["id"]],
-                        "text": f"{label(r)} climbs {worst[0]:.0f}% over {worst[2]:.0f} m (its class: at most {MAX_GRADE.get(cls, 20)}%)"})
+                        "text": f"{label(r)} climbs {worst[0]:.0f}% over {worst[2]:.0f} m (its class: at most {limit}%)"})
 
     # 7. a tilted junction: a road climbing more than TILT % more or less than the ground in its first 10 m out of it
     by_id = {r["id"]: r for r in roads}
@@ -272,7 +286,72 @@ def find_problems(roads, junctions):
             out.append({"kind": "tilted junction", "at": list(j["xy"]), "roads": [worst[1]["id"]],
                         "text": f"Junction at {j['height']:.1f} m: {label(worst[1])} climbs {worst[0]:.0f}% more or less than the ground in its first 10 m"})
 
-    order = ["levels too close", "too steep", "tilted junction", "stops short of a road", "step at a junction", "on top of each other", "in the ground or the air"]
+    # 8. a kink across a junction: where a road carries on in a line through a junction, its slope changes by more than KINK % (a hump or
+    # a dip the driver feels). Unlike the tilted junction it doesn't depend on the elevation data, only on the road's own profile
+    for j in junctions:
+        if len(j["roads"]) < 3:
+            continue
+        arms = []
+        for rid in j["roads"]:
+            r = by_id.get(rid)
+            if not r or r["bridge"] or r["tunnel"] or len(r["xy"]) < 2:
+                continue
+            idx = list(range(len(r["xy"]))) if r["from"] == j["id"] else list(range(len(r["xy"]) - 1, -1, -1))
+            for k in idx[1:]:
+                dx, dy = r["xy"][k][0] - j["xy"][0], r["xy"][k][1] - j["xy"][1]
+                d = math.hypot(dx, dy)
+                if d >= 10.0 or k == idx[-1]:
+                    if d >= 3.0:
+                        arms.append((r, (r["z"][k] - r["z"][idx[0]]) / d * 100, math.atan2(dy, dx)))
+                    break
+        for a in range(len(arms)):
+            for b in range(a + 1, len(arms)):
+                if abs((arms[a][2] - arms[b][2] + math.pi) % (2 * math.pi) - math.pi) > math.radians(150):
+                    kink = arms[a][1] + arms[b][1]  # (slopes away from the junction: a smooth carrying on has them opposite)
+                    if abs(kink) > KINK:
+                        out.append({"kind": "kinked junction", "at": list(j["xy"]), "roads": [arms[a][0]["id"], arms[b][0]["id"]],
+                                    "text": f"{label(arms[a][0])} and {label(arms[b][0])} carry on through a junction with a {'crest' if kink < 0 else 'dip'} of {abs(kink):.0f}% ({arms[a][1]:+.0f}% and {arms[b][1]:+.0f}% away from it)"})
+
+    # 9. a merge that is not level: two roads that share a junction, running along each other near it with their lanes overlapping, but
+    # at different heights (the surface tilts sideways across them: an off-ramp's run-in drawn one level off the carriageway it joins)
+    seen_pairs = set()
+    for j in junctions:
+        members = [by_id[i] for i in j["roads"] if i in by_id]
+        for ra in members:
+            for rb in members:
+                if ra["id"] >= rb["id"] or (ra["id"], rb["id"]) in seen_pairs:
+                    continue
+                worst = None
+                overlap_len = 0.0
+                step_a = list(zip(ra["xy"], ra["xy"][1:], ra["z"], ra["z"][1:]))
+                for (a0, a1, z0, z1) in step_a:
+                    length = math.hypot(a1[0] - a0[0], a1[1] - a0[1])
+                    for s in range(max(1, int(length // 3))):
+                        f = (s + 0.5) / max(1, int(length // 3))
+                        q = (a0[0] + f * (a1[0] - a0[0]), a0[1] + f * (a1[1] - a0[1]))
+                        if math.hypot(q[0] - j["xy"][0], q[1] - j["xy"][1]) > MERGE_REACH:
+                            continue
+                        best = None
+                        for k in range(len(rb["xy"]) - 1):
+                            c, d = rb["xy"][k], rb["xy"][k + 1]
+                            dx, dy = d[0] - c[0], d[1] - c[1]
+                            l2 = dx * dx + dy * dy
+                            u = 0 if l2 == 0 else max(0, min(1, ((q[0] - c[0]) * dx + (q[1] - c[1]) * dy) / l2))
+                            gap = math.hypot(q[0] - (c[0] + u * dx), q[1] - (c[1] + u * dy))
+                            if best is None or gap < best[0]:
+                                best = (gap, rb["z"][k] + (rb["z"][k + 1] - rb["z"][k]) * u)
+                        lanes = ra["half"] + rb["half"] - best[0]
+                        if lanes > 0.5:
+                            overlap_len += 3.0
+                            dz = abs((z0 + (z1 - z0) * f) - best[1])
+                            if worst is None or dz > worst:
+                                worst = dz
+                if worst is not None and worst > MERGE_LEVEL and overlap_len >= 12.0:
+                    seen_pairs.add((ra["id"], rb["id"]))
+                    out.append({"kind": "merge not level", "at": list(j["xy"]), "roads": [ra["id"], rb["id"]],
+                                "text": f"{label(ra)} and {label(rb)} overlap for {overlap_len:.0f} m near their junction but differ by up to {worst:.1f} m in height: the surface tilts across them"})
+
+    order = ["levels too close", "too steep", "merge not level", "kinked junction", "tilted junction", "stops short of a road", "step at a junction", "on top of each other", "in the ground or the air"]
     out.sort(key=lambda p: order.index(p["kind"]))
     for p in out:
         p["at"] = [round(p["at"][0], 1), round(p["at"][1], 1)]

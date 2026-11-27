@@ -16,9 +16,9 @@ namespace georoads
 		/** Issues of one cause this close along a road are one issue (cm) */
 		constexpr double RunLength = 500.0;
 
-		/** A deck over another road is only as thick as the room allows: what the mesh builds (RoadMesh.cpp, the skirts), so
-		 *  what the car meets under it is what the player sees */
-		constexpr double TruckAndAir = 460.0, ThinestDeck = 30.0, ThickestDeck = 150.0;
+		/** A deck over another road is only as thick as the room allows, and never a thick one: what the mesh builds
+		 *  (RoadMesh.cpp, the skirts), so what the car meets under it is what the player sees */
+		constexpr double TruckAndAir = 460.0, ThinestDeck = 30.0, ThickestDeck = 60.0;
 
 		/** The road's height at a distance along it (cm) */
 		struct Profile

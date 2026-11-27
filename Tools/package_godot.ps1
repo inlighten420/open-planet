@@ -227,6 +227,9 @@ ESC: pause (Resume, Settings, Quit)    H: hide the HUD    F12: a picture (saved 
 F5: reload the world where you are (if it lags after flying fast for long, or something looks wrong)
 F2: the road editor, FIX THE WORLD: in the free camera, drag a road to where it really is (sideways, up and down, wider
   or narrower; H shows its keys), then Ctrl+C copies what you drew: send it to us and we fix the game's rules with it.
+  Shift+click picks any road without editing it (it turns cyan; X clears them): Ctrl+C then copies a report on the picked
+  roads (which they are, their heights, how they lie against each other). Fly round with F2, pick the ones that look wrong,
+  copy, and send it to us.
 F4: record what goes wrong (Settings, Game, Something wrong? also writes a bug report).
 F6: SEND IT TO US: your last picture, recording, bug report or road edit, as a form on our GitHub page that the game fills
   in; add why and what to look for, drag in the file from the folder that opens, Submit (a free GitHub account).

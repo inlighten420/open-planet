@@ -1,6 +1,7 @@
 // Geodrive Core - AGPL-3.0 (see LICENSE)
 
 #include "RoadScan.h"
+#include "GeoRoads/RoadRoom.h"
 
 #include "GeoRoads/RoadDesign.h"
 
@@ -39,6 +40,10 @@ namespace geoworld
 
 		/** Grade is measured over this many samples (30 m), so a short kink doesn't count as steep */
 		constexpr int32_t SteepWindow = 60;
+		/** A road steeper than its class's limit is a real hill, not a fault, where the land under it is as steep along it,
+		 *  within this (a fraction); never over MostClimb */
+		constexpr float RealHillSlack = 0.02f;
+		constexpr float MostClimb = 0.33f;
 
 		/** A dead end whose rounded end stands this far above the ground just past it stops in mid-air (cm) */
 		constexpr float DeadEndThreshold = 15.0f;
@@ -53,6 +58,21 @@ namespace geoworld
 
 		/** Cliffs steeper than any cutting where the natural ground is gentle; trenches the natural ground doesn't have;
 		 *  only where the road work moved the ground by more than ReshapedBy (cm) */
+		/** Roads only: leaning more than this across the wheel tracks (a road's crossfall and banking stay under ~8%) */
+		constexpr float TiltLimit = 0.08f;
+
+		/** Roads only: bends are measured on the road's middle over 5 m either side (samples), and are judged against the
+		 *  vehicle the road should take (RoadVehicles) */
+		constexpr int32_t BendSpan = 10;
+
+		/** Roads only: the deck's own thickness under a road surface overhead, and surfaces this little above the road are its
+		 *  own (cm). The room needed under the deck is the road's vehicle's height (RoadVehicles) */
+		constexpr float DeckThickness = georoads::room::Deck;
+		constexpr float OverheadFrom = 20.0f;
+
+		/** Roads only: road within this of a fault (cm) doesn't count as drivable */
+		constexpr double FaultReach = 500.0;
+
 		constexpr float CliffSlope = 1.6f;
 		constexpr float NaturalSlope = 0.5f;
 		constexpr float TrenchDepth = 50.0f;
@@ -64,18 +84,6 @@ namespace geoworld
 			return S.size() >= N && S.compare(S.size() - N, N, Suffix) == 0;
 		}
 		bool StartsWith(const std::string& S, const char* Prefix) { return S.rfind(Prefix, 0) == 0; }
-
-		/** Typical speed per road class (m/s), for how sharp a crest may be */
-		float RoadSpeed(const std::string& Highway)
-		{
-			if (EndsWith(Highway, "_link")) { return 19.0f; }	// (before motorway: a motorway_link is a slip road)
-			if (StartsWith(Highway, "motorway") || Highway == "trunk") { return 33.0f; }
-			if (Highway == "primary") { return 28.0f; }
-			if (Highway == "secondary") { return 22.0f; }
-			if (Highway == "tertiary") { return 19.0f; }
-			if (Highway == "residential" || Highway == "unclassified" || Highway == "road") { return 16.0f; }
-			return 11.0f;
-		}
 
 		Vec2 Lerp(const Vec2& A, const Vec2& B, double T) { return A + (B - A) * T; }
 
@@ -155,6 +163,47 @@ namespace geoworld
 				}
 				return bFound;
 			}
+
+			/** Lowest road surface over a point between From and To (cm), or false where there is none */
+			bool Overhead(const Vec2& P, float From, float To, float& Out, int32_t& OutOwner) const
+			{
+				const auto Found = Cells.find({ int32_t(std::floor(P.X / CellSize)), int32_t(std::floor(P.Y / CellSize)) });
+				if (Found == Cells.end())
+				{
+					return false;
+				}
+				bool bFound = false;
+				for (const int32_t Triangle : Found->second)
+				{
+					const geoground::Vec3f& A = Corners[size_t(Triangle) * 3];
+					const geoground::Vec3f& B = Corners[size_t(Triangle) * 3 + 1];
+					const geoground::Vec3f& C = Corners[size_t(Triangle) * 3 + 2];
+					if (std::max({ A.Z, B.Z, C.Z }) <= From || std::min({ A.Z, B.Z, C.Z }) >= To)
+					{
+						continue;
+					}
+					const double Denominator = double(B.Y - C.Y) * (A.X - C.X) + double(C.X - B.X) * (A.Y - C.Y);
+					if (std::fabs(Denominator) < 1.0e-6)
+					{
+						continue;
+					}
+					const double U = (double(B.Y - C.Y) * (P.X - C.X) + double(C.X - B.X) * (P.Y - C.Y)) / Denominator;
+					const double V = (double(C.Y - A.Y) * (P.X - C.X) + double(A.X - C.X) * (P.Y - C.Y)) / Denominator;
+					const double W = 1.0 - U - V;
+					if (U < 0.0 || V < 0.0 || W < 0.0)
+					{
+						continue;
+					}
+					const float Z = float(U * A.Z + V * B.Z + W * C.Z);
+					if (Z > From && Z < To && (!bFound || Z < Out))
+					{
+						Out = Z;
+						OutOwner = Owners[size_t(Triangle)];
+						bFound = true;
+					}
+				}
+				return bFound;
+			}
 		};
 
 		/** The ground the player sees at a point: inside a road corridor its surface (the ground height, at road detail),
@@ -198,6 +247,9 @@ namespace geoworld
 			case RoadDefect::Steep:     return "steeper than the law";
 			case RoadDefect::DeadEnd:   return "dead end in mid-air";
 			case RoadDefect::OddGround: return "odd ground beside road";
+			case RoadDefect::Tilt:      return "leaning sideways";
+			case RoadDefect::Tight:     return "bend too tight for a truck";
+			case RoadDefect::Headroom:  return "short of headroom";
 			default:                    return "?";
 			}
 		}
@@ -213,11 +265,14 @@ namespace geoworld
 			case RoadDefect::Steep:     return "steep";
 			case RoadDefect::DeadEnd:   return "deadend";
 			case RoadDefect::OddGround: return "oddground";
+			case RoadDefect::Tilt:      return "tilt";
+			case RoadDefect::Tight:     return "tight";
+			case RoadDefect::Headroom:  return "headroom";
 			default:                    return "?";
 			}
 		}
 
-		const char* SizeUnit(RoadDefect Type) { return Type == RoadDefect::Launch ? "m/s2" : Type == RoadDefect::Steep ? "%" : "cm"; }
+		const char* SizeUnit(RoadDefect Type) { return Type == RoadDefect::Launch ? "m/s2" : Type == RoadDefect::Steep || Type == RoadDefect::Tilt ? "%" : "cm"; }
 
 		template <typename... Args>
 		std::string Format(const char* Pattern, Args... Values)
@@ -252,8 +307,9 @@ namespace geoworld
 	}
 
 	void ScanRoads(const RoadGraph& Graph, const std::vector<const geoground::MeshData*>& RoadSurfaces, const geoground::Terrain& Ground,
-		const georoads::ParallelForFn& ParallelFor, bool bUK, RoadScanResult& Out)
+		const georoads::ParallelForFn& ParallelFor, bool bUK, RoadScanResult& Out, bool bRoadsOnly)
 	{
+		Out.bRoadsOnly = bRoadsOnly;
 		const auto Start = std::chrono::steady_clock::now();
 		SurfaceIndex Surface;
 		for (const geoground::MeshData* Mesh : RoadSurfaces)
@@ -266,6 +322,9 @@ namespace geoworld
 
 		std::vector<std::vector<RoadFault>> PerEdge(Graph.Edges.size());
 		std::vector<double> Lengths(Graph.Edges.size(), 0.0);
+		std::vector<double> Drivable(Graph.Edges.size(), 0.0), Sound(Graph.Edges.size(), 0.0), Fair(Graph.Edges.size(), 0.0);
+		std::vector<uint8_t> FitsPerEdge(Graph.Edges.size(), 0), NeedsPerEdge(Graph.Edges.size(), 0);
+		std::vector<int32_t> HillsPerEdge(Graph.Edges.size(), 0);
 		const geoground::Box2 Inside(Ground.Bounds.Min + Vec2(AreaEdgeMargin, AreaEdgeMargin), Ground.Bounds.Max - Vec2(AreaEdgeMargin, AreaEdgeMargin));
 
 		auto ScanEdge = [&](int32_t EdgeIndex)
@@ -281,6 +340,8 @@ namespace geoworld
 			// corners, like a wheel does; a sudden switch at a sharp corner would jump the line sideways (a false step).
 			std::vector<Vec2> Centre, Side, CornerNormals;
 			std::vector<float> Expected;
+			std::vector<double> Along;	// (distance from the road's start, cm: for its width where it tapers)
+			double Walked = 0.0;
 			for (int32_t i = 0; i < NP; ++i)
 			{
 				const Vec2 In = i > 0 ? (Edge.Points[size_t(i)] - Edge.Points[size_t(i) - 1]).Normal() : Vec2();
@@ -288,24 +349,44 @@ namespace geoworld
 				const Vec2 Along = (In + Next).Normal();
 				CornerNormals.push_back(Vec2(-Along.Y, Along.X));
 			}
-			for (int32_t i = 0; i + 1 < NP; ++i)
+			// (one even step along the whole road, not each piece between two points cut into its own steps: the jolt and launch
+			// tests take differences between samples, so steps of 34 cm then 49 cm read as a jolt on any steep road, however smooth)
+			std::vector<double> PointAlong(size_t(NP), 0.0);
+			for (int32_t i = 1; i < NP; ++i)
 			{
-				const Vec2 A = Edge.Points[size_t(i)], B = Edge.Points[size_t(i) + 1];
-				const double Length = georoads::Distance(A, B);
-				Lengths[size_t(EdgeIndex)] += Length;
-				const int32_t Steps = std::max(1, int32_t(std::ceil(Length / SampleStep)));
-				for (int32_t Step = 0; Step < Steps; ++Step)
-				{
-					const double T = double(Step) / Steps;
-					Centre.push_back(Lerp(A, B, T));
-					Expected.push_back(Edge.Heights[size_t(i)] + (Edge.Heights[size_t(i) + 1] - Edge.Heights[size_t(i)]) * float(T));
-					Side.push_back(Lerp(CornerNormals[size_t(i)], CornerNormals[size_t(i) + 1], T).Normal());
-				}
+				PointAlong[size_t(i)] = PointAlong[size_t(i) - 1] + georoads::Distance(Edge.Points[size_t(i) - 1], Edge.Points[size_t(i)]);
 			}
-			Centre.push_back(Edge.Points.back());
-			Expected.push_back(Edge.Heights.back());
-			Side.push_back(CornerNormals.back());
+			Walked = PointAlong.back();
+			Lengths[size_t(EdgeIndex)] += Walked;
+			const int32_t Samples = std::max(1, int32_t(std::ceil(Walked / SampleStep)));
+			for (int32_t k = 0, i = 0; k <= Samples; ++k)
+			{
+				const double S = Walked * k / Samples;
+				while (i + 2 < NP && PointAlong[size_t(i) + 1] < S)
+				{
+					++i;
+				}
+				const double Span = PointAlong[size_t(i) + 1] - PointAlong[size_t(i)];
+				const double T = Span > 1e-6 ? std::clamp((S - PointAlong[size_t(i)]) / Span, 0.0, 1.0) : 0.0;
+				Centre.push_back(Lerp(Edge.Points[size_t(i)], Edge.Points[size_t(i) + 1], T));
+				Expected.push_back(Edge.Heights[size_t(i)] + (Edge.Heights[size_t(i) + 1] - Edge.Heights[size_t(i)]) * float(T));
+				Side.push_back(Lerp(CornerNormals[size_t(i)], CornerNormals[size_t(i) + 1], T).Normal());
+				Along.push_back(S);
+			}
 			const int32_t N = int32_t(Centre.size());
+			// (how far each sample is inside a junction's mouth, 1 up to the mouth and fading out
+			// over the 5 m past it as the skin's plate does, and which plate; the road's middle heights kept apart from Expected)
+			std::vector<float> InMouth(size_t(N), 0.0f);
+			std::vector<int32_t> MouthPlate(size_t(N), -1);
+			const std::vector<float> Middle = Expected;
+			for (int32_t i = 0; i < N; ++i)
+			{
+				auto Fade = [](double Past) { const double X = std::clamp(Past / 500.0, 0.0, 1.0); return float(1.0 - X * X * (3.0 - 2.0 * X)); };
+				const float AtStart = Edge.PlateAtStart >= 0 ? Fade(Along[size_t(i)] - Edge.MouthAtStart) : 0.0f;
+				const float AtEnd = Edge.PlateAtEnd >= 0 ? Fade(Walked - Along[size_t(i)] - Edge.MouthAtEnd) : 0.0f;
+				InMouth[size_t(i)] = std::max(AtStart, AtEnd);
+				MouthPlate[size_t(i)] = AtStart >= AtEnd ? Edge.PlateAtStart : Edge.PlateAtEnd;
+			}
 
 			std::vector<RoadFault>& Found = PerEdge[size_t(EdgeIndex)];
 			std::map<std::pair<int32_t, int32_t>, float> TerrainCache;
@@ -318,9 +399,22 @@ namespace geoworld
 			{
 				return (bStartJunction && i * SampleStep < JunctionReach) || (bEndJunction && (N - 1 - i) * SampleStep < JunctionReach);
 			};
-			const float Speed = RoadSpeed(Edge.Highway);
+			// (the road's own signed limit where the map has one, and 10 km/h over it; its class's typical speed only where none is
+			// mapped. A town's main road signed 50 was judged at its class's 100: four times the lift, launches that are not there)
+			const float Speed = georoads::DrivenSpeed(Edge);
 			std::vector<float> CentreHeights;
 			std::vector<char> CentreOnRoad;
+			std::vector<int32_t> CentreOwner;	// (whose tarmac the road's middle stands on)
+			std::vector<float> WheelHeights[2];	// (roads only: the two wheel tracks, for how the road leans)
+			std::vector<char> WheelOnRoad[2];
+			// the vehicle it should take, and what fits it so far: its tightest bend, its lowest room (cm)
+			const uint8_t Needs = NeededVehicle(Edge);
+			const RoadVehicle& Need = RoadVehicles[Needs - 1];
+			double TightestBend = 1e9;
+			float LowestRoom = 1e9f;
+			// the room needed under anything overhead: its vehicle's, or less where the map signs a lower bridge
+			const float Room = Edge.MaxHeight > 0.0f ? std::min(Need.Height, Edge.MaxHeight) : Need.Height;
+			const float Tallest = RoadVehicles[2].Height;
 
 			// three lines for what the car feels (the middle and roughly where the wheels run), plus the two outer edges,
 			// where only the ground is checked (it must stay under the whole width of the road)
@@ -332,13 +426,26 @@ namespace geoworld
 				std::vector<int32_t> Owner(size_t(N), -1);
 				for (int32_t i = 0; i < N; ++i)
 				{
-					const Vec2 P = Centre[size_t(i)] + Side[size_t(i)] * (Edge.HalfWidth * Offset);
+					const Vec2 P = Centre[size_t(i)] + Side[size_t(i)] * (Edge.HalfWidthAt(Along[size_t(i)], Walked) * Offset);
 					float Road = 0.0f;
+					// (in a junction's mouth the surface to expect off the road's middle is its
+					// junction's plate, which leans with the road through; not the road's middle height carried level across)
+					if (InMouth[size_t(i)] > 0.0f)
+					{
+						Expected[size_t(i)] = Middle[size_t(i)] + (Graph.Plates[size_t(MouthPlate[size_t(i)])].HeightAt(P) - Graph.Plates[size_t(MouthPlate[size_t(i)])].HeightAt(Centre[size_t(i)])) * InMouth[size_t(i)];
+					}
 					OnRoad[size_t(i)] = Surface.Height(P, Expected[size_t(i)], Road, Owner[size_t(i)]) ? 1 : 0;
+					// (a road's first and last sample stand exactly on its end line, where the surface stops: on it or a hair past it
+					// by rounding alone. Looked for 10 cm in from the end before it counts as a hole: 65 of London's 90 were these)
+					if (!OnRoad[size_t(i)] && (i == 0 || i == N - 1) && N >= 2)
+					{
+						const Vec2 In = (Centre[size_t(i == 0 ? 1 : N - 2)] - Centre[size_t(i)]).Normal() * 10.0;
+						OnRoad[size_t(i)] = Surface.Height(P + In, Expected[size_t(i)], Road, Owner[size_t(i)]) ? 1 : 0;
+					}
 					Heights[size_t(i)] = Road;
 
 					// the ground is checked along every line every 2 m (in a tunnel the mountain is above the road, rightly)
-					if (OnRoad[size_t(i)] && i % 4 == 0 && !Edge.bTunnel)
+					if (!bRoadsOnly && OnRoad[size_t(i)] && i % 4 == 0 && !Edge.bTunnel)
 					{
 						const float GroundAt = TerrainMeshHeight(Ground, P, TerrainCache);
 						if (GroundAt > Road + GrassThreshold)
@@ -349,7 +456,27 @@ namespace geoworld
 							Found.push_back(F);
 						}
 					}
-					if (Offset == 0.0f && !OnRoad[size_t(i)])
+					// headroom (roads only): every metre, the lowest road surface over the wheel lines
+					if (bRoadsOnly && !bEdgeLine && OnRoad[size_t(i)] && i % 2 == 0)
+					{
+						float Over = 0.0f;
+						int32_t OverOwner = -1;
+						const bool bOver = Surface.Overhead(P, Road + OverheadFrom, Road + Tallest + DeckThickness, Over, OverOwner);
+						if (bOver)
+						{
+							LowestRoom = std::min(LowestRoom, Over - DeckThickness - Road);
+						}
+						if (bOver && Over - Road < Room + DeckThickness)
+						{
+							RoadFault F = Fault(RoadDefect::Headroom, P, Road, Room + DeckThickness - (Over - Road), EdgeIndex, AtJunction(i));
+							const std::string Whose = OverOwner == EdgeIndex ? "its own" : OverOwner < 0 ? "a junction's" :
+								Graph.Edges[size_t(OverOwner)].Name.empty() ? "another road's" : Graph.Edges[size_t(OverOwner)].Name;
+							F.Detail = Format("a surface %.2f m over the road (%s), %.1f m needed%s", (Over - Road) / 100.0f, Whose.c_str(), Room / 100.0f,
+								Edge.MaxHeight > 0.0f ? " (maxheight)" : "");
+							Found.push_back(F);
+						}
+					}
+					if ((Offset == 0.0f || bRoadsOnly) && !OnRoad[size_t(i)])
 					{
 						// size: how far the nearest road surface is from where this road should be (10000 = none at all)
 						float Nearest = 0.0f;
@@ -363,7 +490,28 @@ namespace geoworld
 								break;
 							}
 						}
-						Found.push_back(Fault(RoadDefect::Hole, P, 0.0f, Size, EdgeIndex, AtJunction(i)));
+						// roads only: how far in from where the road's edge should be the gap reaches (cm), the hole's size
+						float Reach = -1.0f;
+						if (bRoadsOnly)
+						{
+							const double Half = Edge.HalfWidthAt(Along[size_t(i)], Walked);
+							for (double In = 10.0; In <= std::fabs(Offset) * Half + 1.0; In += 10.0)
+							{
+								const Vec2 Q = P - Side[size_t(i)] * (Offset > 0.0f ? In : Offset < 0.0f ? -In : 0.0);
+								float Z = 0.0f;
+								int32_t O = -1;
+								if (Offset == 0.0f || Surface.Height(Q, Expected[size_t(i)], Z, O))
+								{
+									Reach = float(Offset == 0.0f ? Half : In);
+									break;
+								}
+							}
+							Size = Reach < 0.0f ? float(std::fabs(Offset) * Half) : Reach;
+						}
+						RoadFault F = Fault(RoadDefect::Hole, P, 0.0f, Size, EdgeIndex, AtJunction(i));
+						F.Detail = Format("offset %.2f, %.1f m from the road's start of %.1f m%s", Offset, Along[size_t(i)] / 100.0, Walked / 100.0,
+							bRoadsOnly ? (Reach < 0.0f ? ", no surface to the middle" : "") : "");
+						Found.push_back(F);
 					}
 				}
 
@@ -371,6 +519,12 @@ namespace geoworld
 				{
 					CentreHeights = Heights;
 					CentreOnRoad = OnRoad;
+					CentreOwner = Owner;
+				}
+				if (std::fabs(Offset) == 0.55f)
+				{
+					WheelHeights[Offset > 0.0f ? 1 : 0] = Heights;
+					WheelOnRoad[Offset > 0.0f ? 1 : 0] = OnRoad;
 				}
 				if (bEdgeLine)
 				{
@@ -432,8 +586,53 @@ namespace geoworld
 				}
 			}
 
+			if (bRoadsOnly)
+			{
+				// leaning: the height across the wheel tracks
+				for (int32_t i = 0; i < N; ++i)
+				{
+					// (a road's lean is judged on its own tarmac. Where it stands on another road's, a side road's first metres on
+					// the road it joins, the surface is that road's: it leans across this one by that road's own slope, as the real
+					// one does. Flattening the main road for it instead put a crest in the main road at every side turning)
+					if ((CentreOwner[size_t(i)] >= 0 && CentreOwner[size_t(i)] != EdgeIndex) || InMouth[size_t(i)] > 0.0f)
+					{
+						continue;
+					}
+					if (!WheelOnRoad[0][size_t(i)] || !WheelOnRoad[1][size_t(i)])
+					{
+						continue;
+					}
+					const double Across = 1.1 * Edge.HalfWidthAt(Along[size_t(i)], Walked);
+					const float Lean = Across > 1.0 ? float(std::fabs(WheelHeights[1][size_t(i)] - WheelHeights[0][size_t(i)]) / Across) : 0.0f;
+					if (Lean > TiltLimit)
+					{
+						Found.push_back(Fault(RoadDefect::Tilt, Centre[size_t(i)], CentreHeights[size_t(i)], Lean * 100.0f, EdgeIndex, AtJunction(i)));
+						Found.back().Over = (Lean - TiltLimit) * 100.0f;
+					}
+				}
+				// bends a truck can't turn: the circle through the middle 5 m back, here and 5 m on (a roundabout's ring is
+				// driven over by the long ones, as a mini roundabout is meant to be)
+				for (int32_t i = BendSpan; i + BendSpan < N && !Edge.bRoundabout; ++i)
+				{
+					const Vec2 A = Centre[size_t(i - BendSpan)], B = Centre[size_t(i)], C = Centre[size_t(i + BendSpan)];
+					const double Cross = std::fabs((B.X - A.X) * (C.Y - A.Y) - (B.Y - A.Y) * (C.X - A.X));
+					if (Cross < 1.0)
+					{
+						continue;
+					}
+					const double Radius = georoads::Distance(A, B) * georoads::Distance(B, C) * georoads::Distance(A, C) / (2.0 * Cross);
+					TightestBend = std::min(TightestBend, Radius);
+					if (Radius < Need.Radius)
+					{
+						RoadFault F = Fault(RoadDefect::Tight, B, CentreHeights[size_t(i)], Need.Radius - float(Radius), EdgeIndex, AtJunction(i));
+						F.Detail = Format("radius %.1f m, a %s needs %.0f m", Radius / 100.0, Need.Name, Need.Radius / 100.0f);
+						Found.push_back(F);
+					}
+				}
+			}
+
 			// steeper than the law: grade over 30 m on the surface the car drives on, against the class's mountain limit
-			if (!Edge.bBridge && !Edge.bTunnel)
+			if (bRoadsOnly || (!Edge.bBridge && !Edge.bTunnel))
 			{
 				const georoads::RoadDesign Design = georoads::DesignFor(Edge, bUK);
 				for (int32_t i = 0; i + SteepWindow < N; i += SteepWindow / 6)
@@ -444,9 +643,30 @@ namespace geoworld
 					}
 					const double Run = georoads::Distance(Centre[size_t(i)], Centre[size_t(i + SteepWindow)]);
 					const float Grade = Run > 1.0 ? float(std::fabs(CentreHeights[size_t(i + SteepWindow)] - CentreHeights[size_t(i)]) / Run) : 0.0f;
-					if (Grade > Design.MaxGradeMountain + 0.005f)
+					// (a street that follows the real hill is not a fault, the owner's rule, 2026-11-21: where the land under it is as
+					// steep along it as it is, within RealHillSlack, it is counted as a real hill. Not a bridge or a tunnel, whose
+					// ground is not their road; and nothing over MostClimb, which no hill excuses: bad height data more likely)
+					bool bRealHill = false;
+					// (a tunnel or a bridge has no land under it to follow: it is as gentle as it can be when it runs straight between
+					// its own two ends, and one no steeper than that line, within RealHillSlack, is as steep as the places it joins
+					// make it. Tunnel Rainier III climbs 44 m in 352 m: 12.6% as a straight line, a fault at its class's 7% however
+					// it is built)
+					if (Grade > Design.MaxGradeMountain + 0.005f && Grade <= MostClimb && (Edge.bBridge || Edge.bTunnel) && Walked > 1.0)
+					{
+						const float Straight = float(std::fabs(Edge.Heights.back() - Edge.Heights.front()) / Walked);
+						bRealHill = Straight + RealHillSlack >= Grade;
+						HillsPerEdge[size_t(EdgeIndex)] += bRealHill ? 1 : 0;
+					}
+					if (Grade > Design.MaxGradeMountain + 0.005f && Grade <= MostClimb && !Edge.bBridge && !Edge.bTunnel)
+					{
+						const float Land = Run > 1.0 ? float(std::fabs(Ground.BareHeight(Centre[size_t(i + SteepWindow)]) - Ground.BareHeight(Centre[size_t(i)])) / Run) : 0.0f;
+						bRealHill = Land + RealHillSlack >= Grade;
+						HillsPerEdge[size_t(EdgeIndex)] += bRealHill ? 1 : 0;
+					}
+					if (Grade > Design.MaxGradeMountain + 0.005f && !bRealHill)
 					{
 						RoadFault F = Fault(RoadDefect::Steep, Centre[size_t(i + SteepWindow / 2)], CentreHeights[size_t(i)], Grade * 100.0f, EdgeIndex, AtJunction(i));
+						F.Over = (Grade - Design.MaxGradeMountain) * 100.0f;
 						F.Detail = Format("limit %.0f%% (flat country %.0f%%)", Design.MaxGradeMountain * 100.0f, Design.MaxGrade * 100.0f);
 						Found.push_back(F);
 					}
@@ -460,7 +680,7 @@ namespace geoworld
 				const int32_t Last = N - 1;
 				const int32_t End = bStart ? 0 : Last;
 				const int32_t Inner = bStart ? std::min(2, Last) : std::max(0, Last - 2);
-				if (Node.Edges.size() != 1 || Edge.bBridge || !Inside.IsInside(Centre[size_t(End)]) || End == Inner)
+				if (bRoadsOnly || Node.Edges.size() != 1 || Edge.bBridge || !Inside.IsInside(Centre[size_t(End)]) || End == Inner)
 				{
 					continue;
 				}
@@ -475,7 +695,7 @@ namespace geoworld
 
 			// the ground beside the road, every 20 m along it: cliffs and trenches. Points on any road surface or in
 			// water are skipped.
-			if (!Edge.bBridge && !Edge.bTunnel)
+			if (!bRoadsOnly && !Edge.bBridge && !Edge.bTunnel)
 			{
 				for (int32_t i = GroundRowEvery / 2; i < N; i += GroundRowEvery)
 				{
@@ -530,6 +750,43 @@ namespace geoworld
 					}
 				}
 			}
+
+			// the biggest vehicle that fits it
+			if (bRoadsOnly)
+			{
+				uint8_t Fits = 0;
+				for (uint8_t v = 0; v < 3; ++v)
+				{
+					const RoadVehicle& V = RoadVehicles[v];
+					if (TightestBend >= V.Radius && LowestRoom >= std::min(V.Height, Edge.MaxHeight > 0.0f ? Edge.MaxHeight : V.Height) && Edge.HalfWidth * 2.0f >= V.Width)
+					{
+						Fits = v + 1;
+					}
+				}
+				FitsPerEdge[size_t(EdgeIndex)] = Fits;
+				NeedsPerEdge[size_t(EdgeIndex)] = Needs;
+			}
+
+			// how much of it is drivable: road with no fault within FaultReach
+			for (int32_t i = 0; i + 1 < N; ++i)
+			{
+				const Vec2 Mid = Lerp(Centre[size_t(i)], Centre[size_t(i) + 1], 0.5);
+				bool bNear = false, bSevere = false, bModerate = false;
+				for (const RoadFault& F : Found)
+				{
+					if ((F.Position - Mid).SizeSquared() < FaultReach * FaultReach)
+					{
+						const FaultGrade Grade = GradeOf(F);
+						bNear = true;
+						bSevere |= Grade == FaultGrade::Severe;
+						bModerate |= Grade == FaultGrade::Moderate;
+					}
+				}
+				const double Step = georoads::Distance(Centre[size_t(i)], Centre[size_t(i) + 1]);
+				Drivable[size_t(EdgeIndex)] += bNear ? 0.0 : Step;
+				Sound[size_t(EdgeIndex)] += bSevere ? 0.0 : Step;
+				Fair[size_t(EdgeIndex)] += bSevere || bModerate ? 0.0 : Step;
+			}
 		};
 		if (ParallelFor)
 		{
@@ -543,6 +800,10 @@ namespace geoworld
 			}
 		}
 
+		for (const int32_t Hills : HillsPerEdge)
+		{
+			Out.RealHills += Hills;
+		}
 		// merge repeats: within a road, faults of one type close together are one fault (the worst of them)
 		for (std::vector<RoadFault>& Found : PerEdge)
 		{
@@ -569,12 +830,98 @@ namespace geoworld
 		{
 			Out.ScannedKm += Length / 100000.0;
 		}
+		for (size_t e = 0; e < Drivable.size(); ++e)
+		{
+			Out.DrivableKm += Drivable[e] / 100000.0;
+			Out.SoundKm += Sound[e] / 100000.0;
+			Out.FairKm += Fair[e] / 100000.0;
+		}
+		if (bRoadsOnly)
+		{
+			Out.Fits = std::move(FitsPerEdge);
+			Out.Needs = std::move(NeedsPerEdge);
+		}
 		Out.Seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - Start).count();
+	}
+
+	uint8_t NeededVehicle(const georoads::RoadEdge& Edge)
+	{
+		// (the owner's rule, 2026-11-21: lorries keep to the main roads; a back street too tight for one is a street lorries
+		// don't use, not a fault. A lorry on the roads that carry traffic through (motorway to tertiary, and their links); a van
+		// on every street and lane below them)
+		return georoads::TakesLorries(Edge) ? 3 : 2;
 	}
 
 	std::vector<std::string> RoadScanSummary(const RoadGraph& Graph, const geoground::Terrain& Ground, const RoadScanResult& Scan)
 	{
 		std::vector<std::string> Lines;
+		if (Scan.bRoadsOnly)
+		{
+			Lines.push_back(Format("[Drive] %.2f of %.2f km drivable by every vehicle (%.1f%%), %.1f faults per km: %d holes, %d jolts, %d launches, %d too steep, %d leaning, %d too tight, %d short of headroom",
+				Scan.DrivableKm, Scan.ScannedKm, Scan.ScannedKm > 0.0 ? 100.0 * Scan.DrivableKm / Scan.ScannedKm : 0.0, Scan.ScannedKm > 0.0 ? Scan.Faults.size() / Scan.ScannedKm : 0.0,
+				Scan.Count(RoadDefect::Hole), Scan.Count(RoadDefect::Jolt), Scan.Count(RoadDefect::Launch), Scan.Count(RoadDefect::Steep), Scan.Count(RoadDefect::Tilt),
+				Scan.Count(RoadDefect::Tight), Scan.Count(RoadDefect::Headroom)));
+			int32_t Bins[4] = { 0, 0, 0, 0 };
+			for (const RoadFault& F : Scan.Faults)
+			{
+				Bins[F.Type != RoadDefect::Hole ? 3 : F.Size <= 10.0f ? 0 : F.Size <= 30.0f ? 1 : 2] += F.Type == RoadDefect::Hole ? 1 : 0;
+			}
+			Lines.push_back(Format("[Drive]   holes by how far in from the road's edge: %d up to 10 cm, %d 10-30 cm, %d further", Bins[0], Bins[1], Bins[2]));
+			// the vehicles: roads by the biggest that fits, and those short of the one they should take
+			double Km[4] = { 0.0, 0.0, 0.0, 0.0 }, ShortKm[4] = { 0.0, 0.0, 0.0, 0.0 };
+			for (size_t e = 0; e < Scan.Fits.size() && e < Graph.Edges.size(); ++e)
+			{
+				const std::vector<Vec2>& P = Graph.Edges[e].Points;
+				double Length = 0.0;
+				for (size_t i = 1; i < P.size(); ++i)
+				{
+					Length += georoads::Distance(P[i - 1], P[i]) / 100000.0;
+				}
+				Km[std::min<uint8_t>(Scan.Fits[e], 3)] += Length;
+				ShortKm[std::min<uint8_t>(Scan.Needs[e], 3)] += Scan.Fits[e] < Scan.Needs[e] ? Length : 0.0;
+			}
+			// the checker's list: each fault under the module that made it
+			{
+				int32_t Faults[size_t(FaultOwner::Count)] = {};
+				for (const RoadFault& F : Scan.Faults)
+				{
+					++Faults[size_t(OwnerOf(Graph, F))];
+				}
+				std::string Text;
+				for (size_t o = 0; o < size_t(FaultOwner::Count); ++o)
+				{
+					Text += Format("%s%s %d", o ? ", " : "", FaultOwnerName(FaultOwner(o)), Faults[o]);
+				}
+				Lines.push_back("[Check] the faults by the module that owns them: " + Text);
+				// and by how bad each is: the road free of severe faults, and free of moderate ones too
+				int32_t Grades[3] = {};
+				std::string Severe;
+				int32_t SevereOf[size_t(RoadDefect::Headroom) + 2] = {};
+				for (const RoadFault& F : Scan.Faults)
+				{
+					const FaultGrade Grade = GradeOf(F);
+					++Grades[size_t(Grade)];
+					if (Grade == FaultGrade::Severe && size_t(F.Type) < sizeof(SevereOf) / sizeof(SevereOf[0]))
+					{
+						++SevereOf[size_t(F.Type)];
+					}
+				}
+				for (size_t t = 0; t < sizeof(SevereOf) / sizeof(SevereOf[0]); ++t)
+				{
+					if (SevereOf[t] > 0)
+					{
+						Severe += Format("%s%d %s", Severe.empty() ? "" : ", ", SevereOf[t], TypeKey(RoadDefect(t)));
+					}
+				}
+				const double Km = std::max(Scan.ScannedKm, 1.0e-6);
+				Lines.push_back(Format("[Grade] %d severe (%s), %d moderate, %d minor. Free of severe faults: %.2f km (%.1f%%); of moderate ones too: %.2f km (%.1f%%); of every fault: %.2f km (%.1f%%)",
+					Grades[2], Severe.empty() ? "none" : Severe.c_str(), Grades[1], Grades[0], Scan.SoundKm, 100.0 * Scan.SoundKm / Km, Scan.FairKm, 100.0 * Scan.FairKm / Km,
+					Scan.DrivableKm, 100.0 * Scan.DrivableKm / Km));
+			}
+			Lines.push_back(Format("[Drive]   real hills: %d stretches steeper than their design limit that follow the land under them (counted, not faults)", Scan.RealHills));
+			Lines.push_back(Format("[Drive]   biggest vehicle that fits: a lorry %.1f km, a van %.1f km, a car %.1f km, none %.1f km; short of what they should take: %.1f km of lorry roads, %.1f km of van roads",
+				Km[3], Km[2], Km[1], Km[0], ShortKm[3], ShortKm[2]));
+		}
 		Lines.push_back(Format("[RoadScan] %.0f km scanned in %.1f s: %d jolts, %d launches, %d grass through road, %d holes", Scan.ScannedKm, Scan.Seconds,
 			Scan.Count(RoadDefect::Jolt), Scan.Count(RoadDefect::Launch), Scan.Count(RoadDefect::Grass), Scan.Count(RoadDefect::Hole)));
 		Lines.push_back(Format("[RoadScan] patrol: %d stretches steeper than the law, %d dead ends in mid-air, %d spots of odd ground beside roads",
@@ -682,16 +1029,76 @@ namespace geoworld
 		return Lines;
 	}
 
+	FaultGrade GradeOf(const RoadFault& Fault)
+	{
+		auto By = [](float Value, float Moderate, float Severe) { return Value >= Severe ? FaultGrade::Severe : Value >= Moderate ? FaultGrade::Moderate : FaultGrade::Minor; };
+		switch (Fault.Type)
+		{
+			case RoadDefect::Jolt:     return By(Fault.Size, 5.0f, 15.0f);		// cm: a manhole's rim; a kerb
+			case RoadDefect::Hole:     return By(Fault.Size, 30.0f, 100.0f);	// cm in from the kerb: a sliver; a wheel's width; half a lane
+			case RoadDefect::Launch:   return By(Fault.Size, 5.0f, 8.0f);		// m/s2: the car goes light; half its weight; its wheels nearly off
+			case RoadDefect::Steep:    return By(Fault.Over, 2.0f, 5.0f);		// points past its limit
+			case RoadDefect::Tilt:     return By(Fault.Over, 2.0f, 7.0f);		// points past 8%: 10%; 15%
+			case RoadDefect::Tight:    return By(Fault.Size, 100.0f, 300.0f);	// cm short of its vehicle's turning circle
+			case RoadDefect::Headroom: return By(Fault.Size, 30.0f, 100.0f);	// cm short of its vehicle's height
+			default:                   return FaultGrade::Moderate;
+		}
+	}
+
+	const char* FaultGradeName(FaultGrade Grade)
+	{
+		return Grade == FaultGrade::Severe ? "severe" : Grade == FaultGrade::Moderate ? "moderate" : "minor";
+	}
+
+	const char* FaultOwnerName(FaultOwner Owner)
+	{
+		switch (Owner)
+		{
+			case FaultOwner::Bends:     return "bends";
+			case FaultOwner::Heights:   return "heights";
+			case FaultOwner::Junctions: return "junctions";
+			case FaultOwner::Surface:   return "surface";
+			default:                    return "levels";
+		}
+	}
+
+	FaultOwner OwnerOf(const RoadGraph& Graph, const RoadFault& Fault)
+	{
+		const RoadEdge& Edge = Graph.Edges[size_t(Fault.Edge)];
+		// (how near the fault is to an end of its road that is locked onto a junction's plate: a landing's reach)
+		constexpr double LandingReach = 4000.0;
+		const bool bAtPlate = (Edge.PlateAtStart >= 0 && georoads::Distance(Fault.Position, Edge.Points.front()) < Edge.MouthAtStart + LandingReach)
+			|| (Edge.PlateAtEnd >= 0 && georoads::Distance(Fault.Position, Edge.Points.back()) < Edge.MouthAtEnd + LandingReach);
+		switch (Fault.Type)
+		{
+			case RoadDefect::Tight:
+				return FaultOwner::Bends;
+			case RoadDefect::Headroom:
+			case RoadDefect::Hole:
+				return FaultOwner::Levels;
+			case RoadDefect::Steep:
+				return Edge.bTunnel || Edge.bBridge ? FaultOwner::Levels : FaultOwner::Heights;
+			case RoadDefect::Launch:
+				return Edge.bTunnel || Edge.bBridge ? FaultOwner::Levels : bAtPlate || Fault.bAtJunction ? FaultOwner::Junctions : FaultOwner::Heights;
+			case RoadDefect::Tilt:
+				return Fault.bAtJunction ? FaultOwner::Junctions : FaultOwner::Surface;
+			case RoadDefect::Jolt:
+				return Fault.Cause == 2 ? FaultOwner::Levels : Fault.bAtJunction ? FaultOwner::Junctions : FaultOwner::Surface;
+			default:
+				return FaultOwner::Surface;
+		}
+	}
+
 	std::string RoadScanCsv(const RoadGraph& Graph, const geoground::Terrain& Ground, const RoadScanResult& Scan)
 	{
-		std::string Csv = "type,size,unit,lat,lon,highway,name,bridge,junction,detail\n";
+		std::string Csv = "type,size,unit,lat,lon,highway,name,bridge,junction,detail,owner,grade\n";
 		for (const RoadFault& F : Scan.Faults)
 		{
 			const RoadEdge& Edge = Graph.Edges[size_t(F.Edge)];
 			double Lat = 0.0, Lon = 0.0;
 			Ground.Projection.ToLatLon(F.Position, Lat, Lon);
-			Csv += Format("%s,%.1f,%s,%.6f,%.6f,%s,\"%s\",%d,%d,\"%s\"\n", TypeKey(F.Type), F.Size, SizeUnit(F.Type), Lat, Lon, Edge.Highway.c_str(),
-				Quoted(Edge.Name).c_str(), Edge.bBridge ? 1 : 0, F.bAtJunction ? 1 : 0, Quoted(F.Detail).c_str());
+			Csv += Format("%s,%.1f,%s,%.6f,%.6f,%s,\"%s\",%d,%d,\"%s\",%s,%s\n", TypeKey(F.Type), F.Size, SizeUnit(F.Type), Lat, Lon, Edge.Highway.c_str(),
+				Quoted(Edge.Name).c_str(), Edge.bBridge ? 1 : 0, F.bAtJunction ? 1 : 0, Quoted(F.Detail).c_str(), FaultOwnerName(OwnerOf(Graph, F)), FaultGradeName(GradeOf(F)));
 		}
 		return Csv;
 	}

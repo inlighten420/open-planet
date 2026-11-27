@@ -1,0 +1,22 @@
+# A reference example of an OFF-RAMP / MERGE RUN-IN, drawn in the game's road editor (2026-10-20) and described by the user.
+# Where: Monaco, Tunnel Aureglia, just north of Giratoire Aureglia (43.7348, 7.4182). OSM way 176510131.
+#
+# The road is a short one-way ramp (layer -2, tunnel) that drops from the surface (road 638, residential, layer 0) and MERGES
+# INTO the carriageway of Tunnel Aureglia (layer -1) at its junction. The user: "this road is very incorrect, it's slanting completely
+# sideways. This should just be its own run-off: a third road, a joining road."
+#
+# What goes wrong: the ramp starts 2.5 m above the carriageway and comes down to it over ~30 m, but its lane already overlaps the
+# carriageway's lane from ~5 m along, while their heights still differ by 1.8, then 1.0, then 0.5 m: the two surfaces cross at
+# different heights, which looks like one big tilted plane. What the drawing shows: the ramp runs ~2 m (up to 2.1 m) to the side,
+# as its own lane beside the carriageway, and joins it level at the junction.
+#
+# The rule it teaches (docs/JUNCTION_RECIPES.md, "merge run-in"): a road merging into a carriageway keeps its lane clear of the
+# carriageway's lane while their heights differ, and merges only once they are level.
+#
+# NOTE: the drawn line below is ILLUSTRATIVE (the user: "I just wanted to show you where it is"). It moves the ramp CLOSER to the
+# carriageway at the top (the gap goes 3.4 m -> 1.3 m), which is the opposite of the rule, so do NOT tune the game to its score.
+# The real target is the road diagram's "merge not level" check (Tools/road_levels.py), and this spot flags in it (the ramp lay over
+# the carriageway for 18 m at up to 1.5 m of height difference).
+Open-Planet road edits near 43.734787, 7.418190 (1 roads). Drawn by hand in the game: a guideline of where the roads should go and how high, not exact lines. Each road's new line from its start: lat, lon, m above the sea.
+road 636 unnamed road (residential), layer -2, tunnel, 3.5 m wide, junctions 735 -> 363: 6 -> 6 points, up to 2.1 m from the game's line, +0.7 m up or down
+    43.734928, 7.418139, 20.4; 43.734837, 7.418160, 19.7; 43.734798, 7.418148, 19.0; 43.734766, 7.418130, 18.3; 43.734715, 7.418125, 17.6; 43.734666, 7.418131, 16.9

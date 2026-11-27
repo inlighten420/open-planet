@@ -324,6 +324,7 @@ namespace geoground
 		{
 			const double All = double(Out.Width) * double(Out.Height);
 			char Line[256];
+			Out.ClearedOnRoads = RoadCells;
 			std::snprintf(Line, sizeof(Line), "[Vegetation] %d x %d cells (%.0f m) from %s: trees %.0f%%, shrubs %.0f%%, water %.0f%%; cleared %lld on roads, %lld in buildings",
 				Out.Width, Out.Height, Cell / 100.0, Out.bFromSatellite ? "the satellite's land cover (ESA WorldCover)" : "the map's forests (no land cover)",
 				100.0 * double(Counts[0]) / All, 100.0 * double(Counts[1]) / All, 100.0 * double(Counts[2]) / All,

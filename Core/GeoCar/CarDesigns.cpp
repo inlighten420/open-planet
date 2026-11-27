@@ -233,6 +233,20 @@ namespace CarDesignsImpl
 		}
 		// the steering column
 		Tube(D.Body, { Wheel + Vec3(3.0f, 0.0f, 0.0f), Vec3(Back + 4.0f, DriverY, Wheel.Z + 6.0f) }, 3.0f, Dash, 10);
+		// the floor (carpet) from the footwell back under the seats, the footwell's front wall under the dashboard, and
+		// the driver's pedals: clutch, brake and throttle from the left, hanging from under the dashboard
+		const Color Carpet = Cloth(Color4(0.05f, 0.05f, 0.055f));
+		Box(D.Body, Vec3((Front + SeatX - 50.0f) * 0.5f, 0.0f, Floor - 1.0f), Vec3((Front - SeatX + 50.0f) * 0.5f, HalfWidth + 6.0f, 1.0f), Carpet);
+		Box(D.Body, Vec3(Front + 2.0f, 0.0f, (Floor + Top - 23.0f) * 0.5f), Vec3(2.0f, HalfWidth + 6.0f, (Top - 23.0f - Floor) * 0.5f), Carpet);
+		const float PedalX = (Front + Back) * 0.5f;
+		const float Left = DriverY > 0.0f ? 1.0f : -1.0f;	// (y is left: the clutch on the driver's left)
+		struct PedalAt { float Y, HalfWide, HalfTall; };
+		for (const PedalAt& P : { PedalAt{ Left * 10.0f, 3.5f, 4.0f }, PedalAt{ Left * 1.0f, 4.5f, 4.0f }, PedalAt{ -Left * 9.0f, 2.5f, 6.5f } })
+		{
+			const Vec3 Pad(PedalX, DriverY + P.Y, Floor + 11.0f);
+			Box(D.Body, Pad, Vec3(0.8f, P.HalfWide, P.HalfTall), Metal(0.6f), Rot(-25.0f, 0.0f, 0.0f));
+			Tube(D.Body, { Pad + Vec3(1.5f, 0.0f, P.HalfTall), Vec3(Front - 4.0f, DriverY + P.Y, Top - 24.0f) }, 0.6f, Dash, 6);
+		}
 		// the console between the seats, the gear lever and handbrake on it
 		const float ConsoleTop = (Top + Floor) * 0.5f - 6.0f + (Top - Floor) * 0.5f - 8.0f;
 		Box(D.Body, Vec3((Back + SeatX) * 0.5f, 0.0f, (Top + Floor) * 0.5f - 6.0f), Vec3((Back - SeatX) * 0.5f + 4.0f, 10.0f, (Top - Floor) * 0.5f - 8.0f), Dash);
@@ -497,8 +511,14 @@ namespace CarDesignsImpl
 			{ R - 62.0f, 80.0f, G + 30.0f, G + 94.0f, 0.86f, 3.4f },
 			{ R - 66.0f, 76.0f, G + 36.0f, G + 90.0f, 0.84f, 3.0f } };
 		const float Inner = static_cast<float>(std::fabs(Frame.Wheels[0].Y)) - 14.0f;
+		// the cockpit's opening over the front seats (as the RS's), lined inside
+		const float OpenFront = F - 48.0f, OpenBack = F - 183.0f, OpenHalf = 72.0f;
+		const auto InOpening = [&](const Vec3& P) { return P.X < OpenFront && P.X > OpenBack && std::fabs(P.Y) < OpenHalf; };
+		const size_t HatchLower = D.Body.Triangles.size();
 		Loft(D.Body, Lower, 12, 64, [&](const Vec3& P) { return P.Z < G + 30.0f ? Carbon() : Body; },
-			[&](const Vec3& P) { return OutsideArches(P, Frame, 3.0f, Inner); });
+			[&](const Vec3& P) { return OutsideArches(P, Frame, 3.0f, Inner) && !(InOpening(P) && P.Z > G + 75.0f); });
+		Lining(D.Body, HatchLower, Cloth(Color4(0.04f, 0.04f, 0.045f)), 1.5f);
+		Box(D.Body, Vec3(OpenBack, 0.0f, G + 60.0f), Vec3(1.5f, OpenHalf, 37.0f), Cloth(Color4(0.04f, 0.04f, 0.045f)));	// behind the seats
 		for (int32_t i = 0; i < NumWheels; ++i)
 		{
 			const Vec3& W = Frame.Wheels[i];
@@ -527,7 +547,8 @@ namespace CarDesignsImpl
 			{ R - 30.0f, G + 143.0f }, { R - 58.0f, G + 120.0f } };
 		// (the B pillar between the doors, and the Swift's broad C pillar, its rear door handle hidden in it)
 		const size_t HatchCabin = D.Body.Triangles.size();
-		Loft(D.Body, Cabin, 36, 96, Glasshouse(Cabin, F - 120.0f, R + 18.0f, G + 97.0f, { F - 118.0f, R - 12.0f, R - 22.0f, R - 32.0f, R - 42.0f }, Body));
+		Loft(D.Body, Cabin, 36, 96, Glasshouse(Cabin, F - 120.0f, R + 18.0f, G + 97.0f, { F - 118.0f, R - 12.0f, R - 22.0f, R - 32.0f, R - 42.0f }, Body),
+			[&](const Vec3& P) { return !(InOpening(P) && std::fabs(P.Y) < 64.0f && P.Z < G + 100.0f); });	// (its floor open too)
 		Lining(D.Body, HatchCabin, Cloth(Color4(0.10f, 0.10f, 0.10f)), 1.5f);
 
 		// swept-back headlights, a wide grille, upright tail lights, mirrors on the doors, a small roof spoiler
@@ -674,8 +695,14 @@ namespace CarDesignsImpl
 			{ CabEnd + 10.0f, 88.0f, G + 42.0f, G + 116.0f, 0.93f, 7.0f },
 			{ CabEnd, 86.0f, G + 44.0f, G + 115.0f, 0.93f, 6.0f } };
 		const float Inner = static_cast<float>(std::fabs(Frame.Wheels[0].Y)) - 15.0f;
+		// the cockpit's opening over the front seats (as the RS's), lined inside
+		const float OpenFront = F - 56.0f, OpenBack = F - 207.0f, OpenHalf = 78.0f;
+		const auto InOpening = [&](const Vec3& P) { return P.X < OpenFront && P.X > OpenBack && std::fabs(P.Y) < OpenHalf; };
+		const size_t BakkieLower = D.Body.Triangles.size();
 		Loft(D.Body, Lower, 12, 64, [&](const Vec3& P) { return P.Z < G + 48.0f ? Carbon() : Body; },
-			[&](const Vec3& P) { return OutsideArches(P, Frame, 4.0f, Inner); });
+			[&](const Vec3& P) { return OutsideArches(P, Frame, 4.0f, Inner) && !(InOpening(P) && P.Z > G + 100.0f); });
+		Lining(D.Body, BakkieLower, Cloth(Color4(0.13f, 0.13f, 0.12f)), 1.5f);
+		Box(D.Body, Vec3(OpenBack, 0.0f, G + 89.0f), Vec3(1.5f, OpenHalf, 27.0f), Cloth(Color4(0.13f, 0.13f, 0.12f)));	// behind the seats
 
 		// the cab: a raked windscreen, a long flat roof over two rows of seats, an upright back window; roof and pillars
 		// in body colour
@@ -691,7 +718,8 @@ namespace CarDesignsImpl
 		const float BPillar = F - 205.0f;
 		// (the B pillar between the doors; the cab's back corners)
 		const size_t BakkieCabin = D.Body.Triangles.size();
-		Loft(D.Body, Cabin, 36, 96, Glasshouse(Cabin, F - 124.0f, CabEnd + 7.0f, G + 117.0f, { BPillar, CabEnd + 10.0f, CabEnd + 20.0f }, Body, G + 162.0f));
+		Loft(D.Body, Cabin, 36, 96, Glasshouse(Cabin, F - 124.0f, CabEnd + 7.0f, G + 117.0f, { BPillar, CabEnd + 10.0f, CabEnd + 20.0f }, Body, G + 162.0f),
+			[&](const Vec3& P) { return !(InOpening(P) && std::fabs(P.Y) < 78.0f && P.Z < G + 120.0f); });	// (its floor open too)
 		Lining(D.Body, BakkieCabin, Cloth(Color4(0.13f, 0.13f, 0.12f)), 1.5f);
 
 		// the load bed: a floor over the rear wheels, sides that clear the arches, a tailgate and a step bumper
@@ -978,8 +1006,14 @@ namespace CarDesignsImpl
 			{ R - 104.0f, 80.0f, G + 24.0f, G + 78.0f, 0.82f, 2.8f },
 			{ R - 112.0f, 70.0f, G + 30.0f, G + 72.0f, 0.80f, 2.4f } };
 		const float Inner = static_cast<float>(std::fabs(Frame.Wheels[0].Y)) - 15.0f;
+		// the cockpit's opening: the lower body's lid (and the glasshouse's floor) cut away over the seats, so the driver
+		// looks into the cabin (dashboard, seats, console, pedals) and not at the body's lid over them; lined inside
+		const float OpenFront = F - 58.0f, OpenBack = R + 50.0f, OpenHalf = 70.0f;
+		const auto InOpening = [&](const Vec3& P) { return P.X < OpenFront && P.X > OpenBack && std::fabs(P.Y) < OpenHalf; };
+		const size_t RSLower = D.Body.Triangles.size();
 		Loft(D.Body, Lower, 12, 64, [&](const Vec3& P) { return P.Z < G + 16.0f ? Carbon() : Body; },
-			[&](const Vec3& P) { return OutsideArches(P, Frame, 3.0f, Inner); });
+			[&](const Vec3& P) { return OutsideArches(P, Frame, 3.0f, Inner) && !(InOpening(P) && P.Z > G + 60.0f); });
+		Lining(D.Body, RSLower, Cloth(Color4(0.035f, 0.035f, 0.038f)), 1.5f);
 		// the front wings standing up either side of the low bonnet, the headlights at their noses
 		for (const float Side : { -1.0f, 1.0f })
 		{
@@ -1026,8 +1060,10 @@ namespace CarDesignsImpl
 		const std::vector<Vec2d> RoofLine = { { F - 55.0f, G + 76.0f }, { F - 85.0f, G + 106.0f }, { F - 112.0f, G + 123.0f }, { F - 135.0f, G + 129.0f },
 			{ R + 80.0f, G + 127.0f }, { R + 40.0f, G + 118.0f }, { R + 10.0f, G + 108.0f }, { R - 25.0f, G + 97.0f }, { R - 55.0f, G + 89.0f } };
 		const size_t RSCabin = D.Body.Triangles.size();
-		Loft(D.Body, Cabin, 36, 96, Glasshouse(Cabin, F - 112.0f, R + 74.0f, G + 82.0f, { R + 70.0f, R + 16.0f, R + 6.0f, R - 4.0f, R - 14.0f, R - 24.0f }, Body));
+		Loft(D.Body, Cabin, 36, 96, Glasshouse(Cabin, F - 112.0f, R + 74.0f, G + 82.0f, { R + 70.0f, R + 16.0f, R + 6.0f, R - 4.0f, R - 14.0f, R - 24.0f }, Body),
+			[&](const Vec3& P) { return !(InOpening(P) && std::fabs(P.Y) < 62.0f && P.Z < G + 86.0f); });	// (its floor open too)
 		Lining(D.Body, RSCabin, Cloth(Color4(0.03f, 0.03f, 0.03f)), 1.5f);
+		Box(D.Body, Vec3(OpenBack, 0.0f, G + 47.0f), Vec3(1.5f, OpenHalf, 33.0f), Cloth(Color4(0.03f, 0.03f, 0.03f)));	// the wall behind the seats
 
 		// the doors' shut lines, the handles, the mirrors on the doors
 		for (const float Side : { -1.0f, 1.0f })

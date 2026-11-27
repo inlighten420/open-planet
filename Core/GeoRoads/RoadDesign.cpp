@@ -117,6 +117,34 @@ namespace georoads
 		return 30.0f;	// living streets, service roads, tracks
 	}
 
+	bool TakesLorries(const RoadEdge& Edge)
+	{
+		const std::string& H = Edge.Highway;
+		const bool bThrough = StartsWith(H, "motorway") || StartsWith(H, "trunk") || StartsWith(H, "primary") || StartsWith(H, "secondary") || StartsWith(H, "tertiary");
+		return bThrough && !Edge.bNoLorries;
+	}
+
+	float TurningRadius(const RoadEdge& Edge)
+	{
+		return TakesLorries(Edge) ? 1000.0f : 700.0f;
+	}
+
+	float DrivenSpeed(const RoadEdge& Edge)
+	{
+		if (Edge.SpeedKmh > 0.0f)
+		{
+			return (Edge.SpeedKmh + 10.0f) / 3.6f;
+		}
+		const std::string& Highway = Edge.Highway;
+		if (EndsWith(Highway, "_link")) { return 19.0f; }	// (before motorway: a motorway_link is a slip road)
+		if (StartsWith(Highway, "motorway") || Highway == "trunk") { return 33.0f; }
+		if (Highway == "primary") { return 28.0f; }
+		if (Highway == "secondary") { return 22.0f; }
+		if (Highway == "tertiary") { return 19.0f; }
+		if (Highway == "residential" || Highway == "unclassified" || Highway == "road") { return 16.0f; }
+		return 11.0f;
+	}
+
 	int32_t RoadRank(const std::string& Highway)
 	{
 		if (StartsWith(Highway, "motorway") || StartsWith(Highway, "trunk")) { return 4; }
@@ -144,6 +172,11 @@ namespace georoads
 		Design.CrestK = Interpolate(KTable, Design.SpeedKmh, [](const KRow& Row) { return Row.Crest; });
 		Design.SagK = Interpolate(KTable, Design.SpeedKmh, [](const KRow& Row) { return Row.Sag; });
 
+		// the tightest bend: banked 6% on fast roads, 4% in town; the tyres' side friction less the faster
+		const float Banking = Design.SpeedKmh >= 80.0f ? 0.06f : 0.04f;
+		const float Friction = std::clamp(0.19f - Design.SpeedKmh / 1600.0f, 0.10f, 0.18f);
+		Design.MinRadius = Design.SpeedKmh * Design.SpeedKmh / (127.0f * (Banking + Friction));
+
 		// big roads are built with deep cuttings and high embankments; small ones mostly follow the ground
 		Design.MaxLift = Design.Rank >= 4 ? 600.0f : Design.Rank == 3 ? 400.0f : Design.Rank == 2 ? 300.0f : Highway == "track" ? 100.0f : 200.0f;
 
@@ -166,4 +199,10 @@ namespace georoads
 		}
 		return Design;
 	}
+}
+
+namespace georoads
+{
+	/** When this file was built (RoadsBuildStamp) */
+	const char* BuildStampRoadDesign() { return __DATE__ " " __TIME__; }
 }

@@ -57,6 +57,8 @@ namespace godot
 		void set_kerbs(bool bOn);
 		/** The truth test: roads solved as if there were no LiDAR, to measure them against it (--truth) */
 		void set_truth(bool bOn);
+		/** The road builder: Old (false, the default) or New (every street laid as a designed alignment first; --roads=new) */
+		void set_aligned_roads(bool bOn);
 		bool get_kerbs() const;
 
 		/** Scan every road of each piece built for bumps, jumps and holes (Core's road scan): the summary to the log, every
@@ -69,6 +71,13 @@ namespace godot
 		void set_view_distance(double Metres);
 		double get_view_distance() const;
 
+		/** Only the roads solid (no ground, buildings or tunnel tubes) and the road scan scoring the road on its own: a hole
+		 *  in a road lets the car through. For the next piece built */
+		/** The road surface as one skin per level (Core GeoMesh/RoadSkin.h) instead of stitched parts. For the next piece built */
+		void set_skin_roads(bool bOn);
+		bool get_skin_roads() const;
+		void set_roads_only(bool bOn);
+		bool get_roads_only() const;
 		void set_scan_roads(bool bOn);
 		bool get_scan_roads() const;
 
@@ -147,6 +156,8 @@ namespace godot
 
 		/** The ground's height under a point (m), roads' corridors included */
 		double ground_height(const Vector3& Position) const;
+		/** The tunnel lamps within Radius (m) of a point: where each one's light is */
+		PackedVector3Array tunnel_lamps_near(const Vector3& Position, double Radius) const;
 
 		/** What collides at a point, for finding holes */
 		String collision_status(const Vector3& Position) const;

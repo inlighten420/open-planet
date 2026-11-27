@@ -90,6 +90,7 @@ namespace geoworld
 		/** Its buildings from the map (their footprints, the piece's frame): a tile's building triangles are tagged
 		 *  with their number here */
 		std::vector<geomesh::BuildingOutline> Outlines;
+		std::vector<geoground::Vec3f> TunnelLamps;	// where each tunnel lamp's light is (the piece's own cm)
 		std::string Summary;
 
 		/** Whether the whole square lies in the trusted part */
@@ -150,9 +151,22 @@ namespace geoworld
 		bool bKerbs = true;
 		/** The truth test: the roads solved as if there were no fine heights (LiDAR), which are then measured against them */
 		bool bTruth = false;
+		/** The road builder: Old (false) or New (true: every street laid as a designed alignment first, RoadAlign.h) */
+		bool bAlignRoads = false;
 
 		/** Scan every road for bumps, jumps and holes once its surfaces are made (RoadScan.h) */
 		bool bScanRoads = false;
+		/** The scan judges the road on its own, the ground left out: the drivability score (RoadScan.h) */
+		bool bRoadsOnly = false;
+		/** The road surface as one skin per level (GeoMesh/RoadSkin.h) */
+		bool bSkinRoads = false;
+
+		/** A road solve stored from before (the host keeps the files, in Cache/roads; Core makes the key and the bytes): read
+		 *  back when it fits the piece exactly, else the roads are solved afresh, the stacked roads taking up to
+		 *  StoredSolveSeconds, and stored for next time. Left empty, every piece is solved within the load budget */
+		std::function<bool(const std::string& Key, std::vector<uint8_t>& Out)> ReadRoadSolve;
+		std::function<void(const std::string& Key, const std::vector<uint8_t>& Bytes)> WriteRoadSolve;
+		double StoredSolveSeconds = 60.0;
 
 		georoads::ParallelForFn ParallelFor;
 		georoads::LogFn Log;

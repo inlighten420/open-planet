@@ -1,11 +1,14 @@
 // Geodrive Core - AGPL-3.0 (see LICENSE)
 
 #include "Terrain.h"
+#include "GeoRoads/RoadRoom.h"
+#include "GeoRoads/RoadGeometry.h"
 #include "Vegetation.h"
 #include "GeoRoads/RoadStacks.h"
-#include "GeoRoads/RoadReroute.h"
+#include "GeoRoads/RoadRamps.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <array>
 #include <chrono>
@@ -51,10 +54,12 @@ namespace geoground
 		/** Under a bridge the ground stays at least this far below the deck (cm), rising at 45 degrees beside it, over
 		 *  BridgeReach beyond its edge */
 		constexpr float BridgeClearance = 300.0f;
-		constexpr float TunnelCover = 850.0f;		// cm over a tunnel's road: its 6.5 m tube and 2 m of earth
+		// (cm over a tunnel's road: the room over it, its shell's roof and the roof, room::ClearOver, and 2 m of earth. 8.5 m
+		// while the tube stood 6.5 m; the tube is 5 m since 2026-11-22)
+		constexpr float TunnelCover = georoads::room::ClearOver(true) + 200.0f;
 		constexpr float TunnelCoverSlope = 0.6f;	// its sides fall this much a cm out (~31 degrees)
 		constexpr float TunnelCoverReach = 1500.0f;	// cm beside it the cover can reach
-		constexpr float TunnelCut = 700.0f;		// cm over its road the ground's cut away in its tube (its roof 6.5 m)
+		constexpr float TunnelCut = georoads::room::ClearOver(true);	// cm over its road the ground's cut away in its tube: to over its roof
 		constexpr float BridgeReach = 2000.0f;
 
 		/** Under the road itself the ground sits this far down, out of sight below the road and its side skirts (cm) */
@@ -73,6 +78,42 @@ namespace geoground
 		 *  of natural ground beyond the earthworks that blends into the land; how far the grid sinks under a corridor,
 		 *  per cm of grid spacing */
 		constexpr double CorridorRowStep = 1000.0;
+		constexpr double RowTolerance = 5.0;	// a road point the ground may skip: within this of the line without it (cm)
+
+		/** The road's line as the ground reads it: only the points that say something. The new road steps lay a point every
+		 *  metre (plates, landings, arcs). The ground built a row across the road at every one, and asked the road surface
+		 *  its height once for every piece of road near every ground point: Monaco's busiest chunk took 11.4 s for 3.3 s,
+		 *  and the rough ground stood over the road all that while. A point stays if leaving it out would move the line
+		 *  more than RowTolerance in plan or in height, or leave a gap longer than MaxStep. */
+		void GroundLine(const RoadEdge& Edge, double MaxStep, std::vector<int32_t>& OutKept)
+		{
+			OutKept.clear();
+			OutKept.push_back(0);
+			const bool bHeights = Edge.Heights.size() == Edge.Points.size();
+			for (size_t From = 0; From + 1 < Edge.Points.size();)
+			{
+				size_t To = From + 1;
+				for (size_t Try = From + 2; Try < Edge.Points.size(); ++Try)
+				{
+					const Vec2 A = Edge.Points[From], B = Edge.Points[Try];
+					const double Length = georoads::Distance(A, B);
+					bool bFits = Length <= MaxStep && Length > 1.0;
+					for (size_t k = From + 1; k < Try && bFits; ++k)
+					{
+						const double Along = std::clamp(georoads::Dot(Edge.Points[k] - A, B - A) / (Length * Length), 0.0, 1.0);
+						bFits = georoads::Distance(Edge.Points[k], A + (B - A) * Along) <= RowTolerance
+							&& (!bHeights || std::abs(Edge.Heights[k] - LerpF(Edge.Heights[From], Edge.Heights[Try], static_cast<float>(Along))) <= RowTolerance);
+					}
+					if (!bFits)
+					{
+						break;
+					}
+					To = Try;
+				}
+				OutKept.push_back(static_cast<int32_t>(To));
+				From = To;
+			}
+		}
 		constexpr float CorridorBlend = 1500.0f;
 		constexpr float CorridorSinkPerSpacing = 0.8f;
 
@@ -102,7 +143,7 @@ namespace geoground
 		const Vec4f RockColor{ 0.045f, 0.040f, 0.033f, 1.0f };
 		const Vec4f SeabedColor{ 0.10f, 0.08f, 0.04f, 1.0f };
 
-		uint64_t Key(int32_t X, int32_t Y) { return (static_cast<uint64_t>(static_cast<uint32_t>(X)) << 32) | static_cast<uint32_t>(Y); }
+		using georoads::CellKey;
 		double SmoothStepD(double A, double B, double X)
 		{
 			if (X < A) { return 0.0; }
@@ -130,15 +171,19 @@ namespace geoground
 			return Out.size() >= 3;
 		}
 
-		/** Median over a 7-sample window removes single-sample spikes from the elevation data */
+		/** Median over a 7-sample window removes single-sample spikes from the elevation data. The window is the same either side of
+		 *  each sample, narrowing towards the ends (a road's end keeps its own height): one reaching only inwards there took a height
+		 *  from along the road, and every road's end is a junction (a driveway falling 4 m in its first 5 m sank a Monaco junction 0.7 m) */
 		void Median(std::vector<float>& Values)
 		{
 			const std::vector<float> Source = Values;
-			for (int32_t i = 0; i < static_cast<int32_t>(Values.size()); ++i)
+			const int32_t N = static_cast<int32_t>(Values.size());
+			for (int32_t i = 0; i < N; ++i)
 			{
 				std::array<float, 7> Window;
 				int32_t Count = 0;
-				for (int32_t j = std::max(0, i - 3); j <= std::min(static_cast<int32_t>(Values.size()) - 1, i + 3); ++j)
+				const int32_t Reach = std::min({ 3, i, N - 1 - i });
+				for (int32_t j = i - Reach; j <= i + Reach; ++j)
 				{
 					Window[Count++] = Source[j];
 				}
@@ -243,8 +288,10 @@ namespace geoground
 		CoverMask.assign(size_t(MaskWidth) * MaskHeight, 0);
 		WaterLevel.assign(size_t(MaskWidth) * MaskHeight, NoWater);
 
-		// buildings per cell (their middles), for telling town roads from country ones
+		// buildings per cell (their middles), for telling town roads from country ones; and their outlines, for the roads under them
 		BuildingCount.assign(size_t(MaskWidth) * MaskHeight, 0);
+		Footprints.clear();
+		FootprintCells.clear();
 		for (const georoads::OsmWay& Way : Data.Ways)
 		{
 			if (!Way.Tag("building") || Way.Nodes.empty())
@@ -253,6 +300,7 @@ namespace geoground
 			}
 			Vec2 Sum;
 			int32_t Count = 0;
+			std::vector<Vec2> Outline;
 			for (const int64_t Id : Way.Nodes)
 			{
 				const auto Found = Data.Nodes.find(Id);
@@ -260,7 +308,25 @@ namespace geoground
 				{
 					Sum = Sum + Found->second;
 					++Count;
+					Outline.push_back(Found->second);
 				}
+			}
+			if (Outline.size() >= 4 && Way.Nodes.front() == Way.Nodes.back())
+			{
+				Box2 Box;
+				for (const Vec2& P : Outline)
+				{
+					Box += P;
+				}
+				const int32_t Index = static_cast<int32_t>(Footprints.size());
+				for (int32_t X = FloorToInt((Box.Min.X - MaskOrigin.X) / MaskCell); X <= FloorToInt((Box.Max.X - MaskOrigin.X) / MaskCell); ++X)
+				{
+					for (int32_t Y = FloorToInt((Box.Min.Y - MaskOrigin.Y) / MaskCell); Y <= FloorToInt((Box.Max.Y - MaskOrigin.Y) / MaskCell); ++Y)
+					{
+						FootprintCells[CellKey(X, Y)].push_back(Index);
+					}
+				}
+				Footprints.push_back(std::move(Outline));
 			}
 			if (Count > 0)
 			{
@@ -436,7 +502,7 @@ namespace geoground
 		for (size_t EdgeIndex = 0; EdgeIndex < Graph.Edges.size(); ++EdgeIndex)
 		{
 			const RoadEdge& Edge = Graph.Edges[EdgeIndex];
-			const std::pair<int64_t, int32_t> Way(Edge.WayId, Edge.WayPart);
+			const std::pair<int64_t, int32_t> Way(Edge.WayId, static_cast<int32_t>(EdgeIndex));
 			const auto Baked = Bake.Heights.find(Way);
 			if (Baked == Bake.Heights.end())
 			{
@@ -497,7 +563,7 @@ namespace geoground
 		return true;
 	}
 
-	void Terrain::ComputeRoadProfiles(RoadGraph& Graph, const RoadBake* Bake, bool bRerouted) const
+	bool Terrain::ComputeRoadProfiles(RoadGraph& Graph, const RoadBake* Bake) const
 	{
 		const int32_t NumEdges = static_cast<int32_t>(Graph.Edges.size());
 
@@ -523,21 +589,8 @@ namespace geoground
 			}
 		}
 
-		// baked roads: the solved heights are already known
-		if (Bake && ApplyRoadBake(Graph, SamplePoints, *Bake))
-		{
-			return;
-		}
-
-		for (int32_t EdgeIndex = 0; EdgeIndex < NumEdges; ++EdgeIndex)
-		{
-			for (const Vec2& Point : SamplePoints[EdgeIndex])
-			{
-				SampleHeights[EdgeIndex].push_back(DemHeight(Point));
-			}
-		}
-
 		// roads on measured ground (LiDAR under 80% of them or more): their heights are trusted (RoadDesign)
+		// (before a stored solve is read back: it isn't stored, and the design rules and the road scan judge the road by it)
 		const bool bFine = Dem && Dem->HasFine() && !Dem->bIgnoreFine;
 		int32_t MeasuredRoads = 0;
 		for (int32_t EdgeIndex = 0; EdgeIndex < NumEdges; ++EdgeIndex)
@@ -561,6 +614,80 @@ namespace geoground
 		{
 			Log(georoads::Format("[Heights] %d of %d road pieces on measured ground (LiDAR): followed closely, comfort curves only", MeasuredRoads, NumEdges));
 		}
+
+		// baked roads: the solved heights are already known
+		if (Bake && ApplyRoadBake(Graph, SamplePoints, *Bake))
+		{
+			return true;
+		}
+
+		for (int32_t EdgeIndex = 0; EdgeIndex < NumEdges; ++EdgeIndex)
+		{
+			for (const Vec2& Point : SamplePoints[EdgeIndex])
+			{
+				SampleHeights[EdgeIndex].push_back(DemHeight(Point));
+			}
+		}
+
+		// a road under a building (a passage, a car park entrance) or under a roof the map says it has (building_passage,
+		// covered): the height data there is the building, its roof or its floors, never the road. Its ground under it comes
+		// from the road either side, never higher than the data (Liaison Marquet ran 135 m under a building that read 22 m over
+		// the road; Boulevard du Larvotto's passage at the east end read 21 m over a road at 6 m)
+		int32_t UnderBuildings = 0;
+		auto OnFine = [this](const Vec2& Point)
+		{
+			double Lat, Lon;
+			Projection.ToLatLon(Point, Lat, Lon);
+			float Height;
+			return Dem && Dem->HasFine() && !Dem->bIgnoreFine && Dem->SampleFine(Lat, Lon, Height);
+		};
+		for (int32_t EdgeIndex = 0; EdgeIndex < NumEdges; ++EdgeIndex)
+		{
+			const RoadEdge& Edge = Graph.Edges[EdgeIndex];
+			if (Edge.bBridge || Edge.bTunnel || Edge.Layer > 0 || (Footprints.empty() && !Edge.bCovered))
+			{
+				continue;
+			}
+			const std::vector<Vec2>& Points = SamplePoints[EdgeIndex];
+			std::vector<float>& Heights = SampleHeights[EdgeIndex];
+			const int32_t N = static_cast<int32_t>(Points.size());
+			std::vector<uint8_t> Under(N);
+			for (int32_t i = 0; i < N; ++i)
+			{
+				// (a covered road's own ends hold it; a building's outline counts only on measured ground: coarser data never saw the roof)
+				Under[i] = Edge.bCovered ? (i > 0 && i + 1 < N ? 1 : 0) : UnderBuilding(Points[i]) && OnFine(Points[i]) ? 1 : 0;
+			}
+			for (int32_t i = 0; i < N;)
+			{
+				if (!Under[i])
+				{
+					++i;
+					continue;
+				}
+				int32_t j = i;
+				while (j < N && Under[j])
+				{
+					++j;
+				}
+				// (from the road just outside at both ends; a road ending under the building keeps the height it went in at)
+				if (i > 0 || j < N)
+				{
+					const float From = i > 0 ? Heights[i - 1] : Heights[j];
+					const float To = j < N ? Heights[j] : Heights[i - 1];
+					for (int32_t k = i; k < j; ++k)
+					{
+						Heights[k] = std::min(Heights[k], LerpF(From, To, static_cast<float>(k - i + 1) / (j - i + 1)));
+					}
+					++UnderBuildings;
+				}
+				i = j;
+			}
+		}
+		if (UnderBuildings > 0)
+		{
+			Log(georoads::Format("[Heights] %d stretches of road under a building: their ground from the road either side", UnderBuildings));
+		}
+
 
 		// --- 2. the elevation data reads the tops of trees in forest. How tall they are is measured where roads cross a
 		// short stretch of forest with open ground either side: the forest reads this much higher than a straight line
@@ -642,11 +769,14 @@ namespace geoground
 		std::vector<std::vector<float>> Solved;
 		georoads::HeightOptions HeightOptions = Options.Heights;
 		HeightOptions.bFollowLand = Options.bFollowLand;
-		std::vector<georoads::StuckRoad> Stuck;
-		HeightOptions.Stuck = bRerouted ? nullptr : &Stuck;
-		const auto SolveStart = std::chrono::steady_clock::now();
+		// (the road lab: one junction followed through the solve, GEODRIVE_WATCH=lat,lon)
+		double WatchLat, WatchLon;
+		if (const char* Watch = std::getenv("GEODRIVE_WATCH"); Watch && std::sscanf(Watch, "%lf,%lf", &WatchLat, &WatchLon) == 2)
+		{
+			HeightOptions.bWatch = true;
+			HeightOptions.Watch = Projection.ToWorld(WatchLat, WatchLon);
+		}
 		georoads::SolveHeights(Graph, Points, Measured, Solved, HeightOptions);
-		const double SolveSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - SolveStart).count();
 		LogFollow(Graph, Points, Solved);
 		for (int32_t EdgeIndex = 0; EdgeIndex < NumEdges; ++EdgeIndex)
 		{
@@ -654,20 +784,9 @@ namespace geoground
 			Graph.Edges[EdgeIndex].Heights = std::move(Solved[EdgeIndex]);
 		}
 
-		// --- 5. roads mapped lying on another level's with too little room moved beside it, and ramps the solve could not fit
-		// (too steep, or too close to a road over or under them) given a longer line beside their road, where there is room;
-		// then all of it solved again on the new lines ---
-		// (only where the first solve was quick: a city's would take as long again, so its roads keep the map's lines until
-		// the map is packed with them solved)
-		constexpr double RerouteBudget = 4.5;	// s
-		if (!bRerouted && SolveSeconds > RerouteBudget)
-		{
-			Log(georoads::Format("[Reroute] skipped: the solve took %.1f s (over %.0f s), so roads keep the map's lines here", SolveSeconds, RerouteBudget));
-		}
-		else if (!bRerouted && georoads::SeparateStacked(Graph, Options.Heights.Log) + georoads::RerouteRamps(Graph, Stuck, Options.Heights.Log) > 0)
-		{
-			ComputeRoadProfiles(Graph, nullptr, true);
-		}
+		// --- 5. the ramp template's profile: a ramp that changes level laid level beside its carriageway, then evenly ---
+		georoads::LevelRampHeights(Graph, Options.Heights.Log);
+		return false;
 	}
 
 	void Terrain::LogFollow(const RoadGraph& Graph, const std::vector<std::vector<Vec2>>& Points, const std::vector<std::vector<float>>& Solved) const
@@ -749,6 +868,7 @@ namespace geoground
 		EdgeKerb.assign(NumEdges, 0.0f);
 		Segments.clear();
 		SegmentGrid.clear();
+		LowestCells.clear();
 		RoadGrid.clear();
 
 		// the portal cut at each end of each tunnel: up to 30 m in (half a short tunnel), the road's width and a little more
@@ -804,6 +924,7 @@ namespace geoground
 
 		// 1. every road's segments, in road order
 		std::vector<int32_t> EdgeFirst(NumEdges + 1, -1);
+		std::vector<int32_t> Kept;
 		for (int32_t EdgeIndex = 0; EdgeIndex < NumEdges; ++EdgeIndex)
 		{
 			const RoadEdge& Edge = Graph->Edges[EdgeIndex];
@@ -824,13 +945,20 @@ namespace geoground
 				&& IsTown(Edge.Points[0]) && IsTown(Edge.Points.back()) && IsTown(Edge.Points[Edge.Points.size() / 2]);
 			EdgeKerb[EdgeIndex] = bKerbed ? KerbHeight : 0.0f;
 			TownRoads += bKerbed ? 1 : 0;
-			for (size_t i = 0; i + 1 < Edge.Points.size(); ++i)
+			GroundLine(Edge, CorridorRowStep, Kept);
+			for (size_t k = 0; k + 1 < Kept.size(); ++k)
 			{
 				RoadSegment& Segment = Segments.emplace_back();
-				Segment.A = Edge.Points[i];
-				Segment.B = Edge.Points[i + 1];
+				Segment.From = Kept[k];
+				Segment.To = Kept[k + 1];
+				Segment.A = Edge.Points[size_t(Segment.From)];
+				Segment.B = Edge.Points[size_t(Segment.To)];
 				// as wide as the road is along this segment (wider or narrower where it tapers)
-				const double Next = Along + georoads::Distance(Segment.A, Segment.B);
+				double Next = Along;
+				for (int32_t i = Segment.From; i < Segment.To; ++i)
+				{
+					Next += georoads::Distance(Edge.Points[size_t(i)], Edge.Points[size_t(i) + 1]);
+				}
 				Segment.HalfWidth = std::max(Edge.HalfWidthAt(Along, EdgeLength), Edge.HalfWidthAt(Next, EdgeLength));
 				Along = Next;
 				Segment.Edge = EdgeIndex;
@@ -861,7 +989,11 @@ namespace geoground
 				{
 					continue;
 				}
-				const int32_t Middle = First + Pair.UpperSegment;
+				int32_t Middle = First;	// (the piece of its ground line the crossing is on)
+				while (Middle + 1 < End && Segments[Middle].To <= Pair.UpperSegment)
+				{
+					++Middle;
+				}
 				for (const int32_t Step : { -1, 1 })
 				{
 					double Along = 0.0;
@@ -905,14 +1037,13 @@ namespace geoground
 				return;
 			}
 			const RoadEdge& Edge = Graph->Edges[Segment.Edge];
-			const int32_t i = Index - EdgeFirst[Segment.Edge];
 			const Vec2 Along = (Segment.B - Segment.A).Normal();
 			const Vec2 Side(-Along.Y, Along.X);
 			float Difference = 0.0f, CrossSlope = 0.0f;
 			for (const double T : { 0.0, 0.5, 1.0 })
 			{
 				const Vec2 Centre = Segment.A + (Segment.B - Segment.A) * T;
-				const float Road = LerpF(Edge.Heights[i], Edge.Heights[i + 1], static_cast<float>(T));
+				const float Road = LerpF(Edge.Heights[size_t(Segment.From)], Edge.Heights[size_t(Segment.To)], static_cast<float>(T));
 				for (const double Sign : { -1.0, 1.0 })
 				{
 					const Vec2 VergeEdge = Centre + Side * (Sign * (Edge.HalfWidth + Verge));
@@ -959,7 +1090,7 @@ namespace geoground
 					{
 						for (int32_t Y = FloorToInt((Box.Min.Y - Width) / RoadCell); Y <= FloorToInt((Box.Max.Y + Width) / RoadCell); ++Y)
 						{
-							RoadGrid[Key(X, Y)].push_back(Index);
+							RoadGrid[CellKey(X, Y)].push_back(Index);
 						}
 					}
 				}
@@ -969,7 +1100,7 @@ namespace geoground
 				{
 					for (int32_t Y = Y0; Y <= Y1; ++Y)
 					{
-						SegmentGrid[Key(X, Y)].push_back(Index);
+						SegmentGrid[CellKey(X, Y)].push_back(Index);
 					}
 				}
 			}
@@ -984,8 +1115,10 @@ namespace geoground
 	float Terrain::GroundHeight(const Vec2& Position) const
 	{
 		float Natural = BareHeight(Position);
+		// (right over a tunnel's tube: its cover, and its road's height; kept to the end, below)
+		float OverTube = -std::numeric_limits<float>::max(), TubeRoad = -std::numeric_limits<float>::max();
 
-		// over a tunnel the ground's at least its cover above the road (its 6.5 m tube and 2 m of earth), sloping down at
+		// over a tunnel the ground's at least its cover above the road (its tube and 2 m of earth), sloping down at
 		// its sides: a shallow one under the map's smoothed heights (the 30 m ones: Monaco's are 2 m under them, or out)
 		// had its tube standing on the ground. Where it isn't that deep, the ground's raised: cut and cover, as it's built
 		if (!Tubes.empty() && Surface)
@@ -1012,8 +1145,14 @@ namespace geoground
 					{
 						continue;
 					}
-					const float Cover = Surface->Height(Closest, Bore.Edge) + TunnelCover - Beside * TunnelCoverSlope;
+					const float Road = Surface->Height(Closest, Bore.Edge);
+					const float Cover = Road + TunnelCover - Beside * TunnelCoverSlope;
 					Natural = std::max(Natural, Cover);
+					if (Beside <= 0.0f)
+					{
+						OverTube = std::max(OverTube, Cover);
+						TubeRoad = std::max(TubeRoad, Road);
+					}
 				}
 			}
 		}
@@ -1025,7 +1164,7 @@ namespace geoground
 			Natural = std::min(Natural, Water - LakeDepth);
 		}
 
-		const auto Found = SegmentGrid.find(Key(FloorToInt(Position.X / SegmentCell), FloorToInt(Position.Y / SegmentCell)));
+		const auto Found = SegmentGrid.find(CellKey(FloorToInt(Position.X / SegmentCell), FloorToInt(Position.Y / SegmentCell)));
 		if (Found == SegmentGrid.end() || !Surface)
 		{
 			return Natural;
@@ -1047,6 +1186,7 @@ namespace geoground
 		// land style: the lowest 45-degree ceiling from any road (and which road), and the lowest from roads other than it
 		float LowestCeiling = std::numeric_limits<float>::max(), OtherCeiling = std::numeric_limits<float>::max();
 		int32_t LowestCeilingEdge = -1;
+		float AboveTube = std::numeric_limits<float>::max();	// the lowest cutting from a road a tunnel passes under
 
 		// how far this point is beside each nearby road's carriageway (cm): a kerbed road drops its kerb within KerbClear
 		// of another road's edge, as kerbs drop at junction mouths
@@ -1078,9 +1218,23 @@ namespace geoground
 			const double Distance = georoads::Distance(Closest, Position);
 			if (Segment.bBridge)
 			{
-				// under a bridge: at least BridgeClearance below the deck, rising at 45 degrees beyond its edge
+				// under a bridge: at least BridgeClearance below the deck, rising at 45 degrees beyond its edge. Not past the
+				// bridge's own ends: there is no deck there, the ground meets the road. (Pont Sainte-Devote runs between two
+				// tunnel mouths in Monaco; its clearance reached 20 m on into each tunnel, took their ground cover down into
+				// them and their shells stood out of the cliff, 2026-11-21)
+				const double Raw = LengthSquared > 1.0 ? georoads::Dot(Position - Segment.A, AB) / LengthSquared : 0.0;
+				const size_t Last = Roads->Edges[size_t(Segment.Edge)].Points.size() - 1;
+				const bool bPastEnd = (Raw < 0.0 && Segment.From == 0) || (Raw > 1.0 && size_t(Segment.To) == Last);
 				const float Beside = std::max(0.0f, static_cast<float>(Distance) - Segment.HalfWidth);
-				if (Beside < Segment.Reach)
+				if (bPastEnd && Beside < Verge)
+				{
+					// (past its end: the ground meets the deck there, just under it, and climbs from 2 m on at 45 degrees. A tunnel's
+					// cover started right at the end of a bridge into it and stood up through the bridge's last metres)
+					const Vec2 End = Raw < 0.0 ? Segment.A : Segment.B;
+					const float Past = static_cast<float>(georoads::Distance(End, Position));
+					UnderBridges = std::min(UnderBridges, Surface->Height(End, Segment.Edge) - BedDepth + std::max(0.0f, Past - 200.0f));
+				}
+				if (Beside < Segment.Reach && !bPastEnd)
 				{
 					const Vec2 UnderDeck = Distance <= Segment.HalfWidth ? Position : Closest + (Position - Closest) * (Segment.HalfWidth / Distance);
 					UnderBridges = std::min(UnderBridges, Surface->Height(UnderDeck, Segment.Edge) - BridgeClearance + Beside);
@@ -1101,6 +1255,16 @@ namespace geoground
 				: Segment.Kerb > 0.0f && !NearOtherRoad(Segment.Edge) ? -(Segment.Kerb + PavementRise * std::clamp((Beside - KerbOut) / Verge, 0.0f, 1.0f)) : CarveDepth);
 
 			const float Beyond = std::max(0.0f, Out);
+			// (a road the tunnel passes under keeps the ground under its cutting; and any road at all keeps it under its own
+			// surface on its tarmac and verge: the cover had stood over a road beside a tunnel's mouth, terrain through the road)
+			if (Road > TubeRoad + georoads::room::Vehicle)
+			{
+				AboveTube = std::min(AboveTube, Road + Segment.CutSlope * Beyond);
+			}
+			else if (Out < 0.0f)
+			{
+				AboveTube = std::min(AboveTube, Road);
+			}
 
 			// "land" style: the ground eases back to natural over a width that grows with how far it has to go, the
 			// strongest road nearby winning (where two hold it fully, the lower one, so it stays under both)
@@ -1156,12 +1320,96 @@ namespace geoground
 		// ground stays clear below it
 		const float LandCap = BestEdge == LowestCeilingEdge ? OtherCeiling : LowestCeiling;
 		const float Shaped = bFollowLand ? std::min(BestWeight > 0.0f ? BestHeight : Natural, LandCap) : Lowest <= Highest ? std::clamp(Natural, Lowest, Highest) : NearestHeight;
+		// (a tunnel keeps its cover, whatever the roads beside it do. The road at its mouth dug its cutting on into the hill, the
+		// ground over the tube came down into it, and was thrown away as in the tunnel's way: no ground at all over the first
+		// 30 m of Monaco's tunnels, their shells standing out of the hillside, "the tunnel is sticking out of a lot of places",
+		// the owner, 2026-11-21. Only a road the tunnel passes under keeps the ground down, under its own surface)
+		{
+			static const char* WatchText = std::getenv("GEODRIVE_GROUNDWATCH");
+			double Lat = 0.0, Lon = 0.0;
+			if (WatchText && std::sscanf(WatchText, "%lf,%lf", &Lat, &Lon) == 2 && georoads::Distance(Projection.ToWorld(Lat, Lon), Position) < 30.0)
+			{
+				std::printf("Geodrive: [GroundWatch] height: natural %.2f (bare %.2f), over tube %.2f (its road %.2f), road above it cuts to %.2f, under bridges %.2f, shaped %.2f (between %.2f and %.2f, nearest %.2f, land %d)\n",
+					Natural / 100.0, BareHeight(Position) / 100.0, OverTube / 100.0, TubeRoad / 100.0, AboveTube / 100.0, UnderBridges / 100.0, Shaped / 100.0, Lowest / 100.0, Highest / 100.0, NearestHeight / 100.0, bFollowLand ? 1 : 0);
+				std::fflush(stdout);
+			}
+		}
+		if (OverTube > -std::numeric_limits<float>::max())
+		{
+			return std::max(std::min(Shaped, UnderBridges), std::min({ OverTube, AboveTube, UnderBridges }));
+		}
 		return std::min(Shaped, UnderBridges);
+	}
+
+	bool Terrain::LowestIn(const Box2& Box, float& OutLowest) const
+	{
+		constexpr double Cell = 10000.0, Step = 2500.0;
+		const double X0 = std::max(Box.Min.X, Bounds.Min.X), X1 = std::min(Box.Max.X, Bounds.Max.X);
+		const double Y0 = std::max(Box.Min.Y, Bounds.Min.Y), Y1 = std::min(Box.Max.Y, Bounds.Max.Y);
+		if (X0 >= X1 || Y0 >= Y1)
+		{
+			return false;
+		}
+		OutLowest = std::numeric_limits<float>::max();
+		std::lock_guard<std::mutex> Lock(LowestGuard);
+		for (int32_t CX = FloorToInt(X0 / Cell); CX <= FloorToInt((X1 - 1.0) / Cell); ++CX)
+		{
+			for (int32_t CY = FloorToInt(Y0 / Cell); CY <= FloorToInt((Y1 - 1.0) / Cell); ++CY)
+			{
+				auto Found = LowestCells.find(CellKey(CX, CY));
+				if (Found == LowestCells.end())
+				{
+					// the ground every 25 m (its edges too), and every road point in it: a road in a narrow cutting is lower than
+					// any ground a 25 m step happens on
+					float Lowest = std::numeric_limits<float>::max();
+					const Vec2 Corner(CX * Cell, CY * Cell);
+					for (int32_t I = 0; I <= RoundToInt(Cell / Step); ++I)
+					{
+						for (int32_t J = 0; J <= RoundToInt(Cell / Step); ++J)
+						{
+							Lowest = std::min(Lowest, GroundHeight(Corner + Vec2(I * Step, J * Step)));
+						}
+					}
+					const Box2 Square(Corner, Corner + Vec2(Cell, Cell));
+					for (int32_t GX = FloorToInt(Corner.X / SegmentCell); GX <= FloorToInt((Corner.X + Cell) / SegmentCell); ++GX)
+					{
+						for (int32_t GY = FloorToInt(Corner.Y / SegmentCell); GY <= FloorToInt((Corner.Y + Cell) / SegmentCell); ++GY)
+						{
+							const auto Near = SegmentGrid.find(CellKey(GX, GY));
+							if (Near == SegmentGrid.end())
+							{
+								continue;
+							}
+							for (const int32_t Index : Near->second)
+							{
+								const RoadSegment& Segment = Segments[Index];
+								const std::vector<float>& Heights = Roads->Edges[Segment.Edge].Heights;
+								if (Segment.bBridge || size_t(Segment.To) >= Heights.size())
+								{
+									continue;
+								}
+								if (Square.IsInside(Segment.A))
+								{
+									Lowest = std::min(Lowest, Heights[size_t(Segment.From)] - BedDepth);
+								}
+								if (Square.IsInside(Segment.B))
+								{
+									Lowest = std::min(Lowest, Heights[size_t(Segment.To)] - BedDepth);
+								}
+							}
+						}
+					}
+					Found = LowestCells.emplace(CellKey(CX, CY), Lowest).first;
+				}
+				OutLowest = std::min(OutLowest, Found->second);
+			}
+		}
+		return true;
 	}
 
 	bool Terrain::InCorridor(const Vec2& Position) const
 	{
-		const auto Found = SegmentGrid.find(Key(FloorToInt(Position.X / SegmentCell), FloorToInt(Position.Y / SegmentCell)));
+		const auto Found = SegmentGrid.find(CellKey(FloorToInt(Position.X / SegmentCell), FloorToInt(Position.Y / SegmentCell)));
 		if (Found != SegmentGrid.end())
 		{
 			for (const int32_t Index : Found->second)
@@ -1180,7 +1428,7 @@ namespace geoground
 	{
 		// within a road's sink radius: its corridor reaches more than a grid triangle further, so every triangle touching
 		// this vertex is covered
-		const auto Found = SegmentGrid.find(Key(FloorToInt(Position.X / SegmentCell), FloorToInt(Position.Y / SegmentCell)));
+		const auto Found = SegmentGrid.find(CellKey(FloorToInt(Position.X / SegmentCell), FloorToInt(Position.Y / SegmentCell)));
 		if (Found != SegmentGrid.end())
 		{
 			for (const int32_t Index : Found->second)
@@ -1231,7 +1479,7 @@ namespace geoground
 
 	bool Terrain::RoadOver(const Vec2& Position, Ignore Skip, float& OutTop) const
 	{
-		const auto Found = RoadGrid.find(Key(FloorToInt(Position.X / RoadCell), FloorToInt(Position.Y / RoadCell)));
+		const auto Found = RoadGrid.find(CellKey(FloorToInt(Position.X / RoadCell), FloorToInt(Position.Y / RoadCell)));
 		if (!Surface)
 		{
 			return false;
@@ -1250,7 +1498,7 @@ namespace geoground
 			bFound = true;
 		}
 		// and what the road is as built beyond its segments' width: a junction, the paving between roads, a corner's mitre
-		const auto Cell = TriangleGrid.find(Key(FloorToInt(Position.X / TriangleCell), FloorToInt(Position.Y / TriangleCell)));
+		const auto Cell = TriangleGrid.find(CellKey(FloorToInt(Position.X / TriangleCell), FloorToInt(Position.Y / TriangleCell)));
 		if (Cell != TriangleGrid.end())
 		{
 			for (const int32_t Index : Cell->second)
@@ -1308,7 +1556,7 @@ namespace geoground
 				{
 					for (int32_t Y = FloorToInt(MinY / TriangleCell); Y <= FloorToInt(MaxY / TriangleCell); ++Y)
 					{
-						TriangleGrid[Key(X, Y)].push_back(Index);
+						TriangleGrid[CellKey(X, Y)].push_back(Index);
 					}
 				}
 			}
@@ -1318,6 +1566,34 @@ namespace geoground
 	void Terrain::AddGroundTriangle(MeshData& Out, const Vec3f& A, const Vec3f& B, const Vec3f& C, const Vec3f& NA, const Vec3f& NB, const Vec3f& NC,
 		const Vec4f& CA, const Vec4f& CB, const Vec4f& CC, GroundCheck& Check) const
 	{
+		// (GEODRIVE_GROUNDWATCH=lat,lon: what the ground does over one spot, every triangle laid over it and what became of it)
+		static const char* WatchText = std::getenv("GEODRIVE_GROUNDWATCH");
+		bool bWatched = false;
+		if (WatchText)
+		{
+			double Lat = 0.0, Lon = 0.0;
+			if (std::sscanf(WatchText, "%lf,%lf", &Lat, &Lon) == 2)
+			{
+				const Vec2 W = Projection.ToWorld(Lat, Lon);
+				const double D = (B.Y - C.Y) * (A.X - C.X) + (C.X - B.X) * (A.Y - C.Y);
+				if (std::abs(D) > 1.0e-6)
+				{
+					const double L1 = ((B.Y - C.Y) * (W.X - C.X) + (C.X - B.X) * (W.Y - C.Y)) / D;
+					const double L2 = ((C.Y - A.Y) * (W.X - C.X) + (A.X - C.X) * (W.Y - C.Y)) / D;
+					bWatched = L1 >= 0.0 && L2 >= 0.0 && L1 + L2 <= 1.0;
+					if (bWatched)
+					{
+						float Top = 0.0f;
+						const bool bRoad = RoadOver(W, {}, Top);
+						const float Z = float(L1 * A.Z + L2 * B.Z + (1.0 - L1 - L2) * C.Z);
+						std::printf("Geodrive: [GroundWatch] kind %d triangle at %.2f m there (corners %.2f %.2f %.2f); GroundHeight %.2f, bare %.2f; road over: %s %.2f; in a tunnel's way: %s\n",
+							Check.Kind, Z / 100.0, A.Z / 100.0, B.Z / 100.0, C.Z / 100.0, GroundHeight(W) / 100.0, BareHeight(W) / 100.0, bRoad ? "yes" : "no", Top / 100.0,
+							InPortalCut(Vec3f(float(W.X), float(W.Y), Z)) ? "yes" : "no");
+						std::fflush(stdout);
+					}
+				}
+			}
+		}
 		// check the corners, the middle of each side and the centre against any road surface there; a big triangle (a long
 		// one up a cutting) every ~1.5 m across it as well, or one could reach over the road between its checks: nothing
 		// but the road may be in the road's space
@@ -1356,7 +1632,34 @@ namespace geoground
 			// (and what is still in a tunnel's way, a big triangle reaching over it with its corners outside: left out)
 			if ((RoadOver(Vec2(P.X, P.Y), {}, Top) && P.Z > Top - GroundUnderRoad) || InPortalCut(P))
 			{
+				// (a big triangle partly in a tunnel's way is cut in four and each kept that is clear, down to a metre and a half:
+				// a 10 m triangle from the road at a tunnel's mouth up to the hill over it was left out whole, a hole in the hill
+				// over the tunnel's first metres, its shell standing in it. The new corners lie on the old sides, so the ground
+				// stays whole with the triangles beside it)
+				thread_local int32_t Depth = 0;
+				if (InPortalCut(P) && Longest > 150.0f && Depth < 4)
+				{
+					auto Mid = [](const Vec3f& X, const Vec3f& Y) { return (X + Y) * 0.5f; };
+					auto MidN = [](const Vec3f& X, const Vec3f& Y) { return ((X + Y) * 0.5f).Normal(); };
+					auto MidC = [](const Vec4f& X, const Vec4f& Y) { return Vec4f{ (X.X + Y.X) * 0.5f, (X.Y + Y.Y) * 0.5f, (X.Z + Y.Z) * 0.5f, (X.W + Y.W) * 0.5f }; };
+					const Vec3f AB = Mid(A, B), BC = Mid(B, C), CA2 = Mid(C, A);
+					const Vec3f NAB = MidN(NA, NB), NBC = MidN(NB, NC), NCA = MidN(NC, NA);
+					const Vec4f CAB = MidC(CA, CB), CBC = MidC(CB, CC), CCA = MidC(CC, CA);
+					++Depth;
+					AddGroundTriangle(Out, A, AB, CA2, NA, NAB, NCA, CA, CAB, CCA, Check);
+					AddGroundTriangle(Out, AB, B, BC, NAB, NB, NBC, CAB, CB, CBC, Check);
+					AddGroundTriangle(Out, CA2, BC, C, NCA, NBC, NC, CCA, CBC, CC, Check);
+					AddGroundTriangle(Out, AB, BC, CA2, NAB, NBC, NCA, CAB, CBC, CCA, Check);
+					--Depth;
+					return;
+				}
 				++Check.ByKind[Check.Kind];
+				if (bWatched)
+				{
+					std::printf("Geodrive: [GroundWatch]   left out: sample %.2f/%.2f/%.2f at %.2f m, road over %s %.2f m, tunnel's way %s\n", W.X, W.Y, W.Z, P.Z / 100.0,
+						RoadOver(Vec2(P.X, P.Y), {}, Top) ? "yes" : "no", Top / 100.0, InPortalCut(P) ? "yes" : "no");
+					std::fflush(stdout);
+				}
 				if (Check.Removed++ == 0)
 				{
 					Check.First = Vec2(P.X, P.Y);
@@ -1385,7 +1688,7 @@ namespace geoground
 		{
 			for (int32_t Y = FloorToInt(Area.Min.Y / SegmentCell); Y <= FloorToInt(Area.Max.Y / SegmentCell); ++Y)
 			{
-				const auto Cell = SegmentGrid.find(Key(X, Y));
+				const auto Cell = SegmentGrid.find(CellKey(X, Y));
 				if (Cell == SegmentGrid.end())
 				{
 					continue;
@@ -1606,7 +1909,8 @@ namespace geoground
 		Batched(Edges.size(), 1, [&](size_t FirstEdge, size_t EndEdge, MeshData& Mesh, GroundCheck& Checked)
 		{
 			std::vector<double> Side;
-			std::vector<Vec2> Centres, Across;
+			std::vector<Vec2> Centres, Across, Line;
+			std::vector<int32_t> Kept;
 			std::vector<double> Mitre, InnerReach;
 			std::vector<int32_t> InnerSide;
 			std::vector<Vec3f> Row0, Row1;
@@ -1622,11 +1926,18 @@ namespace geoground
 				Centres.clear();
 				Across.clear();
 				Mitre.clear();	// at a corner the road mesh is this much wider (MaxMiter 2): the verge and kerb move out with it
-				for (size_t i = 0; i + 1 < Edge.Points.size(); ++i)
+				// (along the road's line for the ground, not at every point of it: GroundLine)
+				GroundLine(Edge, RowStep, Kept);
+				Line.clear();
+				for (const int32_t Point : Kept)
 				{
-					const Vec2 A = Edge.Points[i], B = Edge.Points[i + 1];
+					Line.push_back(Edge.Points[size_t(Point)]);
+				}
+				for (size_t i = 0; i + 1 < Line.size(); ++i)
+				{
+					const Vec2 A = Line[i], B = Line[i + 1];
 					const Vec2 Dir = (B - A).Normal();
-					const Vec2 In = i > 0 ? (A - Edge.Points[i - 1]).Normal() : Dir;
+					const Vec2 In = i > 0 ? (A - Line[i - 1]).Normal() : Dir;
 					const Vec2 Corner = (In + Dir).Normal();
 					const int32_t Steps = std::max(1, CeilToInt(georoads::Distance(A, B) / RowStep));
 					for (int32_t Step = 0; Step < Steps; ++Step)
@@ -1637,8 +1948,8 @@ namespace geoground
 						Mitre.push_back(Step == 0 ? std::min(1.0 / std::max(georoads::Dot(Corner, In), 0.01), 2.0) : 1.0);
 					}
 				}
-				Centres.push_back(Edge.Points.back());
-				const Vec2 LastDir = (Edge.Points.back() - Edge.Points[Edge.Points.size() - 2]).Normal();
+				Centres.push_back(Line.back());
+				const Vec2 LastDir = (Line.back() - Line[Line.size() - 2]).Normal();
 				Across.emplace_back(-LastDir.Y, LastDir.X);
 				Mitre.push_back(1.0);
 
@@ -2038,23 +2349,34 @@ namespace geoground
 		}
 	}
 
-	int64_t Terrain::DataBytes() const
+	bool Terrain::UnderBuilding(const Vec2& Position) const
 	{
-		int64_t Bytes = int64_t(CoverMask.capacity() + WaterLevel.capacity() * sizeof(float) + ForestDepth.capacity() * sizeof(float)
-			+ Segments.capacity() * sizeof(RoadSegment) + EdgeReach.capacity() * sizeof(float) + EdgeKerb.capacity() * sizeof(float) + BuildingCount.capacity() * 2);
-		for (const auto& Cell : SegmentGrid)
+		const int32_t X = FloorToInt((Position.X - MaskOrigin.X) / MaskCell), Y = FloorToInt((Position.Y - MaskOrigin.Y) / MaskCell);
+		const auto Found = FootprintCells.find((static_cast<uint64_t>(static_cast<uint32_t>(X)) << 32) | static_cast<uint32_t>(Y));
+		if (Found == FootprintCells.end())
 		{
-			Bytes += int64_t(32 + Cell.second.capacity() * sizeof(int32_t));
+			return false;
 		}
-		for (const auto& Cell : RoadGrid)
+		for (const int32_t Index : Found->second)
 		{
-			Bytes += int64_t(32 + Cell.second.capacity() * sizeof(int32_t));
+			// (even-odd: a ray to the right crosses the outline an odd number of times from inside)
+			const std::vector<Vec2>& Outline = Footprints[Index];
+			bool bInside = false;
+			for (size_t i = 0, j = Outline.size() - 1; i < Outline.size(); j = i++)
+			{
+				const Vec2& A = Outline[i];
+				const Vec2& B = Outline[j];
+				if ((A.Y > Position.Y) != (B.Y > Position.Y) && Position.X < (B.X - A.X) * (Position.Y - A.Y) / (B.Y - A.Y) + A.X)
+				{
+					bInside = !bInside;
+				}
+			}
+			if (bInside)
+			{
+				return true;
+			}
 		}
-		for (const auto& Water : WaterPolygons)
-		{
-			Bytes += int64_t(Water.first.capacity() * sizeof(Vec2));
-		}
-		return Bytes;
+		return false;
 	}
 
 	bool Terrain::IsTown(const Vec2& Position) const
@@ -2123,4 +2445,10 @@ namespace geoground
 		}
 		return bIn;
 	}
+}
+
+namespace georoads
+{
+	/** When this file was built (RoadsBuildStamp) */
+	const char* BuildStampTerrain() { return __DATE__ " " __TIME__; }
 }

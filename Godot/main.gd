@@ -52,6 +52,8 @@ var test_teleport := PackedFloat64Array()
 var test_map := false
 var key_test := false
 var reset_test := false
+var deep_wait := -1
+var deep_test := PackedFloat64Array()	# --deeptunneltest=lat,lon,height: the car on a road deep under the ground; it must stay there, and after R too
 var r_test := false	# --rtest: the car put off the road, then back on it (what F twice and the recoveries use)
 var speed_test := 0.0	# seconds of autopilot, flat out along the roads (0 = off)
 var speed_log := 0.0
@@ -217,9 +219,16 @@ var high_view := false	# --high (pictures): the free camera 1.2 km up, looking o
 var race_pic := false	# --racepic (pictures): a second car beside yours, a length ahead, both held on the road; the camera low at the front quarter
 var _rival: RigidBody3D
 var clean_pic := false	# --clean (pictures): no numbers on screen (frame time, memory) and no key hints, for showing the game off
+var shot_later_frame := 480	# --shotlater=<frame>: when --shot's second picture is taken (480: 8 s in), to see a place once everything round it has loaded
 var cam_at := PackedFloat64Array()	# --camat=lat,lon,height,yaw,pitch (pictures): the free camera at that spot, that many metres above the sea (inside a tunnel, say)
+var aligned_roads := true	# --roads=new (the game's own way from 2026-11-21; --roads=old: as it was): the new road builder (every street laid as a designed alignment first)
 var truth_test := false	# --truth (with --dumproads): the roads solved as if there were no LiDAR, to measure against it (Tools/road_levels.py)
-var roads_only := false	# --roadsonly: only the roads drawn (no ground, buildings, tunnels, plants, water): to see their levels
+var views: Array = []	# --views=<file>: many pictures from one load. Each line of the file with a "--camat=lat,lon,height,yaw,pitch" in it is a view (the "this view:" line of a report's .txt will do, or several reports' .txt joined); a first word before it names the picture. The world is loaded once, the camera goes to each in turn, waits for the place to arrive and saves <--shot's name>_<n or name>.png
+var view_index := -1
+var view_wait := 0
+var roads_only := false	# --roadsonly: only the roads drawn (no ground, buildings, tunnels, plants, water) and only they are solid: a hole lets the car through
+var skin_roads := true	# --surface=skin (the game's own way from 2026-11-21; --surface=old: as it was): the road surface built as one skin per level (Core GeoMesh/RoadSkin.h), not stitched parts
+var drive_check := false	# --drivecheck: roads only, every road scored on its own for every vehicle ([Drive] in the log, the faults in Saved/RoadReports), then quit
 var last_made := {}	# (F6 sends it: the last picture, recording, bug report or road edit, {kind, path, text, lat, lon})
 var send_test := false	# --sendtest: a picture and a road edit, and the GitHub links F6 would open for them (printed, not opened)
 var reload_test := false	# --reloadtest: "Reload the world here" pressed once the area is in, then whether it came back
@@ -258,6 +267,8 @@ func _ready() -> void:
 			front_menu = true
 		if arg.begins_with("--area="):
 			area_name = arg.substr(7)
+		elif arg.begins_with("--shotlater="):
+			shot_later_frame = int(arg.substr(12))
 		elif arg.begins_with("--shot="):
 			shot_path = arg.substr(7)
 		elif arg.begins_with("--lat="):
@@ -353,8 +364,18 @@ func _ready() -> void:
 			cam_at = PackedFloat64Array(Array(arg.substr(8).split(",")).map(func(v): return float(v)))
 		elif arg == "--truth":
 			truth_test = true
+		elif arg.begins_with("--roads="):
+			aligned_roads = arg.substr(8) == "new"
+		elif arg.begins_with("--views="):
+			_read_views(arg.substr(8))
 		elif arg == "--roadsonly":
 			roads_only = true
+		elif arg.begins_with("--surface="):
+			skin_roads = arg.substr(10) == "skin"
+		elif arg == "--drivecheck":
+			roads_only = true
+			drive_check = true
+			scan_override = true
 		elif arg == "--roadedit":
 			road_edit_test = true
 		elif arg == "--reloadtest":
@@ -386,6 +407,9 @@ func _ready() -> void:
 			r_test = true
 		elif arg == "--resettest":
 			reset_test = true
+		elif arg.begins_with("--deeptunneltest="):
+			for v in arg.substr(17).split(","):
+				deep_test.append(float(v))
 		elif arg == "--keytest":
 			key_test = true
 		elif arg == "--glb":
@@ -436,7 +460,7 @@ func _ready() -> void:
 			verbose = true
 
 	testing = crash_test or world_map_test or fetch_test.size() == 2 or mp_test != "" or share_test != "" or car_hit_test or hunt_test or zombie_test or roadkill_test or booth_test or workshop_test or editor_test or prop_test or game_maker_test or rules_test or race_test or fence_test or arrive_test or drive_test or engine_test or gpu_profile or build_test or switch_test >= 0.0 or walk_test or plane_test or cruise_test or fly_test or wheel_test or shot_path != "" or speed_test > 0.0 or key_test or reset_test or r_test or menu_test != "" or phone_test != "" or make_test != "" or gen_test or golf_test or event_test != "" or tunnel_test != "" or robot_mode != "" or net_join != "" or net_test > 0.0 \
-		or f_test or test_teleport.size() == 2 or test_map or net_host or side_view or high_view or race_pic or traffic_override >= 0
+		or f_test or deep_test.size() == 3 or test_teleport.size() == 2 or test_map or net_host or side_view or high_view or race_pic or traffic_override >= 0
 	if testing:
 		# (a test's workshop: its own, begun empty; the one in the Saved folder left alone)
 		Packs.testing = true
@@ -529,7 +553,10 @@ func _ready() -> void:
 		world.follow_land = settings.follow_land
 		world.kerbs = settings.kerbs
 		world.scan_roads = settings.scan_roads or scan_override
+		world.roads_only = roads_only
+		world.skin_roads = skin_roads
 		world.set_truth(truth_test)
+		world.set_aligned_roads(aligned_roads)
 		world.building_distance = settings.building_metres()
 		world.verbose = verbose or testing
 		# (the roads painted into the ground far off: the ground shader reads these, so they're there before it's made)
@@ -1024,6 +1051,7 @@ func _apply_settings(window_too: bool = true) -> void:
 		world.kerbs = settings.kerbs
 		world.scan_roads = settings.scan_roads or scan_override
 		world.set_truth(truth_test)
+		world.set_aligned_roads(aligned_roads)
 	if car:
 		car.abs_level = settings.abs_level
 		car.tc_level = settings.tc_level
@@ -3443,9 +3471,22 @@ func _leave_free_camera() -> void:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
 
-# R: onto the nearest road, facing the way the car faces (the Unreal game's RecoverCar)
+# R: onto the nearest road, facing the way the car faces (the Unreal game's RecoverCar). Under the ground (a tunnel) on a
+# solid floor: upright where it is. The nearest road is found by distance along the ground, so in a tunnel it can be the
+# street overhead
 func back_on_road() -> void:
-	place_car(car.global_position, -car.global_transform.basis.z, "Back on the road")
+	var at := car.global_position
+	if world and at.y < world.ground_height(at) - 5.0 and _floor_under(at):
+		reset_in_place()
+		hud.set_status("Back on the road", 3.0)
+		return
+	place_car(at, -car.global_transform.basis.z, "Back on the road")
+
+
+# Something solid (a road, a tunnel's floor) within a few metres under a spot, the car itself left out
+func _floor_under(at: Vector3) -> bool:
+	var ray := PhysicsRayQueryParameters3D.create(at + Vector3.UP * 1.0, at + Vector3.DOWN * 4.0, 0xFFFFFFFF, [car.get_rid()])
+	return not get_world_3d().direct_space_state.intersect_ray(ray).is_empty()
 
 
 # Upright where it is, half a metre up, facing the way it was
@@ -3842,17 +3883,57 @@ func _watch_car(delta: float) -> void:
 			flip_count = 0
 			reset_in_place()
 	# fallen through the ground: back on the road. Under the ground isn't enough (in a tunnel the mountain is above the
-	# road): it must be well below the nearest road too, or have no road near at all
-	if world and at.y < world.ground_height(at) - 20.0:
+	# road): it must be well below the nearest road too, or have no road near at all. And nothing solid under it: a deep
+	# tunnel (under a hill, under the sea) has its floor there, and the nearest road by the map can be the street overhead
+	if world and at.y < world.ground_height(at) - 20.0 and not _floor_under(at):
 		var road: Dictionary = world.nearest_road(at, 30.0, false)
 		if not road.get("found", false) or at.y < (road["position"] as Vector3).y - 10.0:
+			if roads_only:
+				print("Geodrive: [Drive] fell through the road at ", world.to_lat_lon(at), ": a gap in the road surface")
 			print("Geodrive: fell through the ground at ", world.to_lat_lon(at), ": back on the road")
 			back_on_road()
+
+
+# The tunnels' lamps: every fitting glows by itself (the buildings' shader); real lights only at the TUNNEL_LIGHTS nearest
+# the camera, moved as it goes (a real light at each would be hundreds: Monaco has some 600 lamps)
+const TUNNEL_LIGHTS := 6
+var _tunnel_lights: Array[OmniLight3D] = []
+var _tunnel_lights_wait := 0.0
+
+
+func _update_tunnel_lights(delta: float) -> void:
+	_tunnel_lights_wait -= delta
+	if _tunnel_lights_wait > 0.0 or world == null or not world.is_ready():
+		return
+	_tunnel_lights_wait = 0.2
+	if _tunnel_lights.is_empty():
+		for i in TUNNEL_LIGHTS:
+			var light := OmniLight3D.new()
+			light.light_color = Color(1.0, 0.9, 0.72)
+			light.light_energy = 2.5
+			light.omni_range = 16.0
+			light.omni_attenuation = 1.2
+			light.shadow_enabled = false
+			light.visible = false
+			add_child(light)
+			_tunnel_lights.append(light)
+	var eye := camera.global_position
+	var lamps: PackedVector3Array = world.tunnel_lamps_near(eye, 70.0)
+	var order: Array = []
+	for lamp in lamps:
+		order.append([eye.distance_squared_to(lamp), lamp])
+	order.sort_custom(func(a, b): return a[0] < b[0])
+	for i in TUNNEL_LIGHTS:
+		var light := _tunnel_lights[i]
+		light.visible = i < order.size()
+		if light.visible:
+			light.global_position = order[i][1]
 
 
 func _process(delta: float) -> void:
 	if camera == null:
 		return
+	_update_tunnel_lights(delta)
 	if walk_test and Time.get_ticks_msec() > 120000:
 		print("Geodrive walk test: gave up after 2 minutes (never out of the car)")
 		get_tree().quit()
@@ -4036,6 +4117,43 @@ func _process(delta: float) -> void:
 			_unhandled_input(press)
 		else:
 			get_tree().quit()
+	if deep_test.size() == 3 and car and shown_frames >= 100:
+		var spot: Vector3 = world.from_lat_lon(deep_test[0], deep_test[1])
+		spot.y = deep_test[2]
+		if shown_frames == 100:
+			# (the car held still at the spot until the ground and roads round it are solid)
+			_put_car(Transform3D(car.global_transform.basis, spot + Vector3.UP * 1.5))
+			car.freeze = true
+			deep_wait = 0
+		elif deep_wait == 0 and world.is_solid_at(spot):
+			deep_wait = shown_frames
+			var road: Dictionary = world.nearest_road(spot, 30.0, false)
+			var hits := []
+			var from := spot + Vector3.UP * 60.0
+			for k in 8:
+				var q := PhysicsRayQueryParameters3D.create(from, spot + Vector3.DOWN * 40.0, 0xFFFFFFFF, [car.get_rid()])
+				var h := get_world_3d().direct_space_state.intersect_ray(q)
+				if h.is_empty():
+					break
+				hits.append("%.1f" % (h["position"] as Vector3).y)
+				from = (h["position"] as Vector3) + Vector3.DOWN * 0.05
+			print("Geodrive deep tunnel test: solid surfaces straight down (m): ", ", ".join(hits))
+			car.freeze = false
+			_put_car(Transform3D(Basis.looking_at(road.get("direction", Vector3.FORWARD), Vector3.UP), spot + Vector3.UP * 1.5))
+			print("Geodrive deep tunnel test: car put at %.1f m (the ground %.1f m; the nearest road by the map: %s at %.1f m)" % [spot.y,
+				world.ground_height(spot), road.get("name", "none"), (road["position"] as Vector3).y if road.get("found", false) else 0.0])
+		elif deep_wait > 0 and shown_frames - deep_wait in [300, 600]:
+			var off := car.global_position.y - spot.y
+			print("Geodrive deep tunnel test: %s, car %.1f m %s the tunnel road: %s" % ["after 5 s" if shown_frames - deep_wait == 300 else "after R",
+				absf(off), "above" if off >= 0.0 else "below", "PASS" if absf(off) < 3.0 else "FAIL"])
+			if shown_frames - deep_wait == 600:
+				get_tree().quit()
+		elif deep_wait > 0 and shown_frames - deep_wait == 310:
+			var press := InputEventKey.new()
+			press.pressed = true
+			press.keycode = KEY_R
+			press.physical_keycode = KEY_R
+			_unhandled_input(press)
 	if reset_test and car and frame in [100, 101, 110, 140]:
 		if frame == 100:
 			print("Geodrive reset test: before ", car.global_position)
@@ -4163,6 +4281,8 @@ func _process(delta: float) -> void:
 	if roads_only:
 		# everything of the world but the roads and their lines (the layers as PROFILE_PARTS has them)
 		camera.hidden_layers = (1 << 10) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18)
+	if drive_check and world and world.is_ready() and not loading.is_showing():
+		quit_game()	# (the scan ran as the area was built: its [Drive] line and the CSV are written)
 	if dump_roads_path != "" and world and world.is_ready() and not loading.is_showing():
 		print("Geodrive: roads written to %s: %s" % [dump_roads_path, world.dump_roads(dump_roads_path)])
 		dump_roads_path = ""
@@ -4220,12 +4340,52 @@ road 168 Tunnel Dsc Fontvieille (tertiary)...")
 				camera.look_at(house.global_transform * Vector3(1.5, 4.0, -3.0), Vector3.UP)
 				camera._free_pitch = camera.rotation.x
 				camera._free_yaw = camera.rotation.y
-		if shown_frames == 240:
+		if not views.is_empty():
+			if car and shown_frames >= 100:
+				_views_step()
+		elif shown_frames == 240:
 			_save(shot_path)
-		elif shown_frames == 480:
+		elif shown_frames == shot_later_frame:
 			_save(shot_path.get_basename() + "_later.png")
+			if OS.get_environment("GEODRIVE_WHATSHERE") != "":
+				_whats_here()
 			if not (plane_test or walk_test or cruise_test or hunt_test or zombie_test or roadkill_test or booth_test or workshop_test or editor_test or prop_test or game_maker_test or rules_test or race_test):
 				get_tree().quit()	# (those tests end themselves)
+
+
+# GEODRIVE_WHATSHERE=1 (with --shot): every drawn surface straight under the camera, by the node that draws it, to find
+# out which one a thing in a picture belongs to (ground standing over a road: which ground?)
+func _whats_here() -> void:
+	var eye := camera.global_position
+	var stack: Array = [get_tree().root]
+	while not stack.is_empty():
+		var node: Node = stack.pop_back()
+		for child in node.get_children():
+			stack.push_back(child)
+		var drawn := node as MeshInstance3D
+		if drawn == null or drawn.mesh == null or not drawn.is_visible_in_tree():
+			continue
+		var to_local := drawn.global_transform.affine_inverse()
+		var at := to_local * eye
+		var box := drawn.mesh.get_aabb()
+		if at.x < box.position.x or at.x > box.end.x or at.z < box.position.z or at.z > box.end.z:
+			continue
+		var faces := drawn.mesh.get_faces()
+		var found := PackedFloat32Array()
+		for i in range(0, faces.size() - 2, 3):
+			var a := faces[i]; var b := faces[i + 1]; var c := faces[i + 2]
+			if minf(a.x, minf(b.x, c.x)) > at.x or maxf(a.x, maxf(b.x, c.x)) < at.x or minf(a.z, minf(b.z, c.z)) > at.z or maxf(a.z, maxf(b.z, c.z)) < at.z:
+				continue
+			var den := (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z)
+			if absf(den) < 1.0e-9:
+				continue
+			var l1 := ((b.z - c.z) * (at.x - c.x) + (c.x - b.x) * (at.z - c.z)) / den
+			var l2 := ((c.z - a.z) * (at.x - c.x) + (a.x - c.x) * (at.z - c.z)) / den
+			if l1 < 0.0 or l2 < 0.0 or l1 + l2 > 1.0:
+				continue
+			found.append(l1 * a.y + l2 * b.y + (1.0 - l1 - l2) * c.y - at.y)
+		if not found.is_empty():
+			print("Geodrive: [WhatsHere] %s (%d triangles): surfaces %s m from the camera's height" % [drawn.get_path(), faces.size() / 3, Array(found).map(func(v): return snappedf(v, 0.01))])
 
 
 # --racepic: two cars racing, staged: a rival (another body) in the next lane a length ahead, both held where they are
@@ -4909,6 +5069,50 @@ func make_bug_report(note: String, recording: String = "") -> String:
 	zip.close()
 	print("Geodrive: bug report saved: ", path)
 	return path
+
+
+# --views: the file's views read (see `views`)
+func _read_views(path: String) -> void:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		push_warning("--views: cannot read " + path)
+		return
+	while not file.eof_reached():
+		var line := file.get_line().strip_edges()
+		var at := line.find("camat=")
+		if at < 0:
+			continue
+		var numbers := PackedFloat64Array(Array(line.substr(at + 6).get_slice(" ", 0).split(",")).map(func(v): return float(v)))
+		if numbers.size() < 3:
+			continue
+		var first := line.get_slice(" ", 0)
+		views.append([first if not first.begins_with("-") and not first.contains("=") and first != "this" else str(views.size() + 1), numbers])
+	if shot_path == "":
+		shot_path = path.get_basename() + ".png"
+	print("Geodrive: [Views] %d views read from %s" % [views.size(), path])
+
+
+# --views, each frame once the car is in: go to the next view, wait for the place to be there (2.5 s at least, the ground
+# solid under the camera, 15 s at most), save its picture; quit after the last
+func _views_step() -> void:
+	if view_index >= 0:
+		view_wait += 1
+		if view_wait < 150 or (view_wait < 900 and not world.is_solid_at(camera.global_position)):
+			return
+		_save("%s_%s.png" % [shot_path.get_basename(), views[view_index][0]])
+	view_index += 1
+	view_wait = 0
+	if view_index >= views.size():
+		get_tree().quit()
+		return
+	var view: PackedFloat64Array = views[view_index][1]
+	hud.set_shown(false)
+	camera.start_free()
+	var spot: Vector3 = world.from_lat_lon(view[0], view[1])
+	spot.y += view[2] - world.ground_height(spot)	# (metres above the sea, as --camat)
+	camera.global_position = spot
+	camera._free_yaw = deg_to_rad(view[3] if view.size() > 3 else 0.0)
+	camera._free_pitch = deg_to_rad(view[4] if view.size() > 4 else 0.0)
 
 
 func _save(path: String) -> void:

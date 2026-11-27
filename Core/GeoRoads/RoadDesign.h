@@ -31,6 +31,9 @@ namespace georoads
 		float LandingLength = 2000.0f;
 		float LandingGrade = 0.03f;
 
+		/** The tightest bend at its design speed (m): V^2 / 127 (e + f), its banking e and side friction f (AASHTO) */
+		float MinRadius = 90.0f;
+
 		/** Bigger roads keep their shape at junctions: motorway/trunk 4, primary/secondary 3, tertiary 2, others 1 */
 		int32_t Rank = 1;
 	};
@@ -40,6 +43,20 @@ namespace georoads
 
 	/** The usual design speed (km/h) of a road class when it has no maxspeed tag (South African defaults) */
 	float DefaultSpeed(const std::string& Highway);
+
+	/** The speed a road is driven at (m/s): its signed limit and 10 km/h over it; where the map has none, its class's typical
+	 *  speed. The one yardstick for how sharp a crest or a dip may be: whoever lays a road (a landing off a junction's plate) and
+	 *  whoever judges it (the drive check's launches) both ask this. Two yardsticks made Cape Town's landings, laid for 40 km/h,
+	 *  launches at the 60 its streets are signed for */
+	float DrivenSpeed(const struct RoadEdge& Edge);
+
+	/** The biggest vehicle a road must take is a lorry (else a van): the roads that carry traffic through, motorway to tertiary
+	 *  and their links, unless signed hgv=no. Lorries keep to the main roads (the owner's rule, 2026-11-21) */
+	bool TakesLorries(const struct RoadEdge& Edge);
+
+	/** The tightest a road may turn, on its middle line (cm): the turning circle of the biggest vehicle it must take (a lorry
+	 *  10 m, a van 7 m). One yardstick: whoever lays its bends (RoadAlign) and whoever judges them (the drive check) both ask this */
+	float TurningRadius(const struct RoadEdge& Edge);
 
 	/** Motorway/trunk 4, primary/secondary 3, tertiary 2, others 1 */
 	int32_t RoadRank(const std::string& Highway);

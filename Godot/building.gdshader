@@ -155,6 +155,17 @@ void fragment() {
 		shine = 0.35;
 		bumped = n;
 		EMISSION = colour * (n.y < -0.5 ? 0.55 : 0.18);
+		if (own > 0.7 && own <= 0.9) {
+			// a tunnel's floor (Core's G 0.8): dark paving, as the gore between two lanes
+			colour = vec3(0.03, 0.03, 0.032) * mix(vec3(1.0), rough_concrete, near);
+			EMISSION = colour * 0.3;
+		}
+		if (own > 0.9) {
+			// a tunnel's lamp (Core's G 1): the fitting glows, warm white
+			colour = vec3(1.0, 0.9, 0.72);
+			EMISSION = colour * 3.0;
+			rough = 0.4;
+		}
 	}
 	ALBEDO = clamp(colour, 0.0, 1.0);
 	ROUGHNESS = rough;

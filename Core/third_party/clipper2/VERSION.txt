@@ -1,0 +1,1 @@
+Clipper2 1.5.4 (tag Clipper2_1.5.4), https://github.com/AngusJohnson/Clipper2, Boost Software License 1.0: CPP/Clipper2Lib include and src, unchanged.

@@ -1,6 +1,10 @@
 // Geodrive Core - AGPL-3.0 (see LICENSE)
 
 #include "RoadMesh.h"
+#include "GeoRoads/RoadRoom.h"
+#include "GeoRoads/RoadGeometry.h"
+#include "TunnelShell.h"
+#include "RoadSpace.h"
 
 #include <atomic>
 #include <algorithm>
@@ -419,7 +423,7 @@ namespace geomesh
 			return Vec4f{ Kind, Own, Wall, 1.0f };
 		}
 
-		uint64_t CellKey(int32_t X, int32_t Y) { return (static_cast<uint64_t>(static_cast<uint32_t>(X)) << 32) | static_cast<uint32_t>(Y); }
+		using georoads::CellKey;
 	}
 
 	void BuildBuildings(const georoads::OsmData& Data, const std::function<float(const Vec2&)>& GroundHeight, BuildingMeshes& Out,
@@ -530,7 +534,7 @@ namespace geomesh
 		struct CutRegion
 		{
 			std::vector<std::pair<Vec2, Vec2>> Surface, Clear;
-			float RoadTop = 0.0f;
+			float RoadTop = 0.0f, RoadLow = 0.0f;
 			bool bTunnel = false;
 		};
 		auto RoadsNear = [&RoadCells](const std::vector<Vec2>& Footprint, std::vector<RoadPiece>& OutPieces)
@@ -660,6 +664,18 @@ namespace geomesh
 				S.Area = std::abs(geoground::SignedArea(S.Footprint));
 				S.Height = BuildingHeight(Way);
 				S.Min = BuildingMinHeight(Way, S.Height);
+				// (the build's own rule: a part raised off the ground with no road under it stands on the ground. Counted as raised
+				// here, it was "one over the other" and neither was cut round the other: a part of a hillside block in Monaco stood
+				// inside the block, and once both were cut for the same road their walls lay on one line and flickered, 2026-11-25)
+				if (Roads && S.Min > 0.0f)
+				{
+					std::vector<float> Under;
+					RoadsInside(S.Footprint, Under);
+					if (Under.empty())
+					{
+						S.Min = 0.0f;
+					}
+				}
 				for (int32_t X = geoground::FloorToInt(S.Box.Min.X / OverlapCell); X <= geoground::FloorToInt(S.Box.Max.X / OverlapCell); ++X)
 				{
 					for (int32_t Y = geoground::FloorToInt(S.Box.Min.Y / OverlapCell); Y <= geoground::FloorToInt(S.Box.Max.Y / OverlapCell); ++Y)
@@ -745,6 +761,7 @@ namespace geomesh
 				std::vector<Vec2> Poly;
 				float Base = 0.0f;
 				bool bPassage = false;	// over a road: its underside is seen from the street
+				float Top = 0.0f;		// where it stops, under a road that goes through the building higher up (0: the building's top)
 			};
 			std::vector<CarvedPart> Parts;	// what is left of the building once the roads have their space (empty: the whole footprint)
 			std::vector<int32_t> RoofIndices, WinnerIndices;
@@ -894,10 +911,16 @@ namespace geomesh
 					if (AtGround >= 6 && Raised > 0.0f)
 					{
 						// (a part raised off the ground already, with a road at ground level through it: lifted clear of the road)
-						Base = std::max(Base, std::max(Floor, GroundRoadTop) + 450.0f);
+						Base = std::max(Base, std::max(Floor, GroundRoadTop) + georoads::room::Vehicle);
 						bRaised = bTouched = true;
 					}
-					else if (Raised <= 0.0f)
+					// (every building has the roads' space cut out of it, a part raised off the ground too, by its own heights: a raised
+					// part was left whole, and one mapped from 9.5 m up a hillside stood across the Boulevard Charles III's tunnel at
+					// 22.6 m, its windows for the tunnel's wall, the owner's report of 2026-11-25 11:25)
+					const bool bOffGround = bRaised;
+					static const char* RaisedCutEnv = std::getenv("GEODRIVE_RAISEDCUT");
+					static const bool bCutRaised = !(RaisedCutEnv && RaisedCutEnv[0] == '0');	// (=0: the old way)
+					if (Raised <= 0.0f || bCutRaised)
 					{
 						// the road is the boss: where a road runs through the building at ground level the building is cut away as if by a
 						// tunnel (truck height, 4.5 m, over the road's surface), and stays whole beside it and above it, as buildings round a
@@ -916,10 +939,15 @@ namespace geomesh
 						const Vec2 Across(-Along.Y, Along.X);
 						// the surface the road is drawn with (carriageway and shoulders), and beside it a clear strip (the kerb and pavement,
 						// and room so a wall doesn't stand touching the road's edge); past each end too, so pieces at a bend leave no sliver
-						const double SurfaceHalf = Cut.HalfWidth + Cut.Shoulder;
+						// (a tunnel's space is its shell's, wider than its tarmac: the walls stand out from the road's edge, and a junction's
+						// corners are rounded and its gaps closed, TunnelShell.cpp. Cut to the road's own width, a building over a tunnel kept
+						// a strip of its foot inside the wall: brick along the top of the Tunnel Dorsale's walls, a block of windows hanging
+						// in its roundabout, the owner's reports of 2026-11-22 11:02)
+						const double SurfaceHalf = Cut.HalfWidth + Cut.Shoulder + (Cut.bTunnel ? 300.0 : 0.0);
 						const double ClearHalf = SurfaceHalf + 90.0;
 						CutRegion Region;
 						Region.RoadTop = std::max(Cut.HeightA, Cut.HeightB);
+						Region.RoadLow = std::min(Cut.HeightA, Cut.HeightB);
 						Region.bTunnel = Cut.bTunnel;
 						for (const double Half : { SurfaceHalf, ClearHalf })
 						{
@@ -967,6 +995,7 @@ namespace geomesh
 								const Vec2 Out2 = Area.Centre + (P2 - Area.Centre) * (1.0 + 90.0 / std::max(1.0, georoads::Distance(Area.Centre, P2)));
 								CutRegion Region;
 								Region.RoadTop = Area.Height;
+								Region.RoadLow = Area.Height;
 								Region.Surface = TrianglePlanes(Area.Centre, P1, P2);
 								Region.Clear = TrianglePlanes(Area.Centre, Out1, Out2);
 								if (Region.Surface.empty() || Region.Clear.empty())
@@ -979,10 +1008,39 @@ namespace geomesh
 					}
 
 					// (in convex pieces only if a road comes near it: most buildings are left whole)
+					// (a road's space by its own height, RoadSpace.h: a road at the building's foot goes through a passage as before. A
+					// road through it higher up, a deck or a ramp, and a tunnel through its foot, used to be left to one rule for the
+					// whole building, its top taken down under the lowest deck, or to none: 37 places in Monaco where a building's
+					// wall stood across a road, and a gateway built upside down on a road that ran along a building's roof, a block on
+					// the Boulevard du Larvotto. Now the strip the road runs in is cut out of the building between the road's deck
+					// and its headroom, and the building stays under it and over it)
+					// (over tunnels a building starts above the highest of them near it, and nothing of it is kept under one: its foot
+					// on a steep town's hillside reaches metres below the ground, and cut for a ramp 5 m under a roundabout it started
+					// again 7 m over the ramp, inside the roundabout's tunnel: a block of windows hanging in the Tunnel Dorsale's ring,
+					// the owner's reports of 2026-11-22 11:02)
+					float TunnelHigh = -std::numeric_limits<float>::max();
+					for (const CutRegion& Region : Regions)
+					{
+						if (Region.bTunnel && !InsideOf(Footprint, Region.Clear).empty())
+						{
+							TunnelHigh = std::max(TunnelHigh, Region.RoadTop + georoads::room::ClearOver(true));
+						}
+					}
+					auto SpaceOf = [&](const CutRegion& Region, float& OutLow, float& OutHigh)
+					{
+						OutLow = Region.RoadLow - 150.0f;
+						OutHigh = Region.bTunnel ? std::max(TunnelHigh, Region.RoadTop + georoads::room::ClearOver(true)) : Region.RoadTop + georoads::room::ClearOver(false);
+						return !bOffGround && !Region.bTunnel && Region.RoadTop < Floor + 300.0f;	// (at its foot: the passage rule)
+					};
+					auto CutsIt = [&](const CutRegion& Region)
+					{
+						float Low = 0.0f, High = 0.0f;
+						return SpaceOf(Region, Low, High) || (Low < Top && High > Base);
+					};
 					bool bNearRoad = false;
 					for (const CutRegion& Region : Regions)
 					{
-						if ((Region.bTunnel || Region.RoadTop < Floor + 300.0f) && !InsideOf(Footprint, Region.Clear).empty())
+						if (CutsIt(Region) && !InsideOf(Footprint, Region.Clear).empty())
 						{
 							bNearRoad = true;
 							break;
@@ -992,11 +1050,13 @@ namespace geomesh
 					bool bRoadCut = false;
 					for (const CutRegion& Region : Regions)
 					{
-						if (!Region.bTunnel && Region.RoadTop >= Floor + 300.0f)
+						if (!CutsIt(Region))
 						{
-							continue;	// (a bridge over it, taken care of below)
+							continue;	// (a road over its top or under its foot)
 						}
-						const float PassageBase = std::max(Floor, Region.RoadTop) + 450.0f;
+						float SpaceLow = 0.0f, SpaceHigh = 0.0f;
+						const bool bAtFoot = SpaceOf(Region, SpaceLow, SpaceHigh);
+						const float PassageBase = std::max(Base, bAtFoot ? std::max(Floor, Region.RoadTop) + georoads::room::Vehicle : SpaceHigh);
 						std::vector<std::vector<Vec2>> Remaining;
 						for (const std::vector<Vec2>& Piece : Solid)
 						{
@@ -1020,12 +1080,27 @@ namespace geomesh
 							// inside it: over the road itself, a passage (the whole strip, so no wall stands on the kerb); only beside the road,
 							// the strip is simply cut away
 							std::vector<Vec2> InClear = Tidy(Still);
-							if (!InClear.empty() && !Region.bTunnel && !InsideOf(Piece, Region.Surface).empty() && Top - PassageBase >= 250.0f)
+							if (!InClear.empty() && !bAtFoot && !Region.bTunnel && SpaceLow - Base >= 250.0f)
+							{
+								Parts.push_back({ InClear, Base, false, SpaceLow });	// (what of it is under the road)
+							}
+							if (!InClear.empty() && (!bAtFoot || !InsideOf(Piece, Region.Surface).empty()) && Top - PassageBase >= 250.0f)
 							{
 								Parts.push_back({ std::move(InClear), PassageBase, true });
 							}
 						}
 						Solid = std::move(Remaining);
+					}
+					if (const char* Watch = std::getenv("GEODRIVE_BUILDINGWATCH"); Watch && std::atoll(Watch) == Way.Id && Options.Log)
+					{
+						int32_t Cutting = 0, Touching = 0;
+						for (const CutRegion& Region : Regions)
+						{
+							Cutting += CutsIt(Region) ? 1 : 0;
+							Touching += CutsIt(Region) && !InsideOf(Footprint, Region.Clear).empty() ? 1 : 0;
+						}
+						Options.Log(georoads::Format("[BuildingWatch] way %lld: floor %.1f, base %.1f, top %.1f, raised %.1f; %d road pieces near, %d regions (%d at a height that cuts it, %d of them touching), near a road %d, cut %d, carved %d, %d pieces left, %d parts",
+							static_cast<long long>(Way.Id), Floor / 100.0, Base / 100.0, Top / 100.0, Raised / 100.0, int(Cuts.size()), int(Regions.size()), Cutting, Touching, bNearRoad ? 1 : 0, bRoadCut ? 1 : 0, bCarved ? 1 : 0, int(Solid.size()), int(Parts.size())));
 					}
 					if (!bRoadCut && !bCarved)
 					{
@@ -1045,11 +1120,17 @@ namespace geomesh
 							}
 						}
 					}
-					if (Above >= 2 && Top > Deck - 150.0f)
+					// (a raised part with a road over it still stops under the deck, as it did. The others have had the road's own strip
+					// cut out of them above: the whole building is not taken down for it)
+					if (Raised > 0.0f && Above >= 2 && Top > Deck - 150.0f)
 					{
 						Top = Deck - 150.0f;
 						bTouched = true;
 					}
+					Parts.erase(std::remove_if(Parts.begin(), Parts.end(), [Top](const CarvedPart& Part)
+					{
+						return (Part.Top > 0.0f ? std::min(Part.Top, Top) : Top) - Part.Base < 250.0f;
+					}), Parts.end());
 					if (bTouched && Top - Base < 250.0f)
 					{
 						++Batch.NumOnRoads;
@@ -1173,7 +1254,7 @@ namespace geomesh
 					}
 					for (const CarvedPart& Part : Parts)
 					{
-						Emit(Part.Poly, Part.Base, Top, Part.bPassage);
+						Emit(Part.Poly, Part.Base, Part.Top > 0.0f ? std::min(Part.Top, Top) : Top, Part.bPassage);
 					}
 
 				Mesh.Colors.resize(Mesh.Positions.size());
@@ -1327,9 +1408,45 @@ namespace geomesh
 		// buildings' shader, no windows; without a colour of its own it was white, a glass tower's: windows in a tunnel)
 		const size_t FirstWorks = Mesh.Positions.size();
 
+		// the check on the buildings (RoadSpace.h): every road driven through them as they were cut. Listed, not taken out: a
+		// building with pieces missing is worse than one a road clips, and what is listed is a cut that was not made right
+		if (Options.Log)
+		{
+			std::vector<Vec3f> Corners;
+			Corners.reserve(Mesh.Indices.size());
+			for (const int32_t Index : Mesh.Indices)
+			{
+				Corners.push_back(Mesh.Positions[size_t(Index)]);
+			}
+			std::vector<uint8_t> InTheWay;
+			const RoadSpaceReport Space = DriveRoadSpace(*Roads, Corners, InTheWay);
+			Out.ClearBuildings = Space.Places;
+			Options.Log(georoads::Format("[Clear] buildings: %d places where a building stands in a road's space (%d triangles across a road, %d over one too low), listed only%s%s",
+				Space.Places, Space.Across, Space.Over, Space.Where.empty() ? "" : ": ", Space.Where.c_str()));
+			// (each one, GEODRIVE_CLEARWATCH=1: the road and the building, to find which cut was not made)
+			for (size_t k = 0; k < Space.List.size() && std::getenv("GEODRIVE_CLEARWATCH"); ++k)
+			{
+				const RoadSpaceReport::Place& At = Space.List[k];
+				const RoadEdge& Road = Roads->Edges[size_t(At.Edge)];
+				const int32_t Tag = At.Triangle >= 0 && size_t(At.Triangle) < Mesh.Tags.size() ? Mesh.Tags[size_t(At.Triangle)] : -1;
+				float Low = 1.0e9f, High = -1.0e9f;
+				for (int32_t c = 0; c < 3 && At.Triangle >= 0; ++c)
+				{
+					const float Z = Corners[size_t(At.Triangle) * 3 + size_t(c)].Z;
+					Low = std::min(Low, Z);
+					High = std::max(High, Z);
+				}
+				const bool bKnown = Tag >= 0 && size_t(Tag) < Out.Outlines.size();
+				Options.Log(georoads::Format("[ClearWatch] %s %s (%s%s%s layer %d, half %.1f m) at x %.0f y %.0f, road %.1f m: %s triangle %.1f to %.1f m of building way %lld (base %.1f, top %.1f m)",
+					At.bAcross ? "across" : "over", Road.Name.empty() ? "unnamed" : Road.Name.c_str(), Road.Highway.c_str(), Road.bTunnel ? " tunnel" : "", Road.bBridge ? " bridge" : "",
+					Road.Layer, Road.HalfWidth / 100.0, At.At.X / 100.0, At.At.Y / 100.0, At.RoadHeight / 100.0, At.bAcross ? "a wall" : "a roof or floor", Low / 100.0, High / 100.0,
+					bKnown ? static_cast<long long>(Out.Outlines[size_t(Tag)].Id) : -1LL, bKnown ? Out.Outlines[size_t(Tag)].Base / 100.0 : 0.0, bKnown ? Out.Outlines[size_t(Tag)].Top / 100.0 : 0.0));
+			}
+		}
+
 		// open galleries over roads (tunnel=avalanche_protector, the Chapman's Peak half-tunnel): a concrete roof from the
 		// cliff out over the road, on square columns along the open side every few metres. The open side is the lower one.
-		constexpr float Clearance = 450.0f, Thickness = 50.0f, ColumnSize = 50.0f, ColumnStep = 500.0f, IntoCliff = 150.0f, Overhang = 60.0f;
+		constexpr float Clearance = georoads::room::Vehicle, Thickness = georoads::room::Deck, ColumnSize = 50.0f, ColumnStep = 500.0f, IntoCliff = 150.0f, Overhang = 60.0f;
 		auto Quad = [&Mesh](const Vec3f& A, const Vec3f& B, const Vec3f& C, const Vec3f& D, const Vec3f& Normal)
 		{
 			Mesh.AddTriangle(A, B, C, Normal, Vec2f{ 0, 0 }, Vec2f{ 1, 0 }, Vec2f{ 1, 1 });
@@ -1411,123 +1528,30 @@ namespace geomesh
 			Options.Log(georoads::Format("[Buildings] %d open galleries over roads (roof on columns along the open side)", Galleries));
 		}
 
-		// tunnels: a tube along the road (walls and a ceiling, seen from inside and out), open at its ends
-		constexpr float TubeHeight = 650.0f, TubeMargin = 50.0f, StationStep = 1000.0f, MinTube = 450.0f;	// (top: the road over it, at its clearance)
-		auto DoubleQuad = [&Mesh](const Vec3f& A, const Vec3f& B, const Vec3f& C, const Vec3f& D, const Vec3f& Normal)
-		{
-			Mesh.AddTriangle(A, B, C, Normal, Vec2f{ 0, 0 }, Vec2f{ 1, 0 }, Vec2f{ 1, 1 });
-			Mesh.AddTriangle(A, C, D, Normal, Vec2f{ 0, 0 }, Vec2f{ 1, 1 }, Vec2f{ 0, 1 });
-			Mesh.AddTriangle(A, C, B, -Normal, Vec2f{ 0, 0 }, Vec2f{ 1, 1 }, Vec2f{ 1, 0 });
-			Mesh.AddTriangle(A, D, C, -Normal, Vec2f{ 0, 0 }, Vec2f{ 0, 1 }, Vec2f{ 1, 1 });
-		};
-		int32_t Tunnels = 0;
-		auto CarriesOnUnderground = [](const georoads::RoadGraph& Graph, const RoadEdge& Edge, bool bStart)
-		{
-			const int32_t Node = bStart ? Edge.StartNode : Edge.EndNode;
-			if (Node < 0 || Node >= int32_t(Graph.Nodes.size()))
-			{
-				return false;
-			}
-			int32_t Tunnels = 0;
-			for (const int32_t Other : Graph.Nodes[Node].Edges)
-			{
-				Tunnels += Graph.Edges[Other].bTunnel ? 1 : 0;
-			}
-			return Tunnels >= 2;	// (this one and another)
-		};
-		for (const RoadEdge& Edge : Roads->Edges)
-		{
-			if (!Edge.bTunnel || Edge.Points.size() < 2 || Edge.Heights.size() != Edge.Points.size())
-			{
-				continue;
-			}
-			std::vector<Vec2> Points, Dirs;
-			std::vector<float> Heights;
-			Stations(Edge, StationStep * 0.4f, Points, Dirs, Heights);	// (4 m: round a bend, a roundabout's, the walls follow it)
-
-			// the tunnel is a thin shell (walls and a roof) that forms like a building does, against what is round it: its roof is
-			// 6.5 m over the road under a hill, and comes down to just under the ground where that is nearer, never lower than
-			// 4.5 m (a lorry); where the ground is lower still it stands out as a low covered road, not a block. It has no end walls,
-			// so a mouth is open; where it meets another tunnel road its wall isn't there, so they join; and the road under or over
-			// it is kept 6.5 m clear by the clearance pass and the buildings are cut away from it, so nothing else conflicts
-			const float Half = Edge.HalfWidth + TubeMargin;
-			// the road is the boss: no wall or roof where another road runs (a junction, a side road, a tunnel beside this one: they
-			// share the space). Is there a road of another edge over this spot, its surface within the shell's height?
-			const int32_t OwnEdge = static_cast<int32_t>(&Edge - Roads->Edges.data());
-			auto RoadThrough = [&](const Vec2& Where, float Low, float High)
-			{
-				const auto Found = RoadCells.find(CellKey(geoground::FloorToInt(Where.X / PassageCell), geoground::FloorToInt(Where.Y / PassageCell)));
-				if (Found == RoadCells.end())
-				{
-					return false;
-				}
-				for (const RoadPiece& Other : Found->second)
-				{
-					if (Other.Edge == OwnEdge)
-					{
-						continue;
-					}
-					const Vec2 AB = Other.B - Other.A;
-					const double Length2 = AB.SizeSquared();
-					const double T = Length2 > 1.0 ? std::clamp(georoads::Dot(Where - Other.A, AB) / Length2, 0.0, 1.0) : 0.0;
-					if (georoads::Distance(Other.A + AB * T, Where) > Other.HalfWidth + Other.Shoulder + TubeMargin)
-					{
-						continue;
-					}
-					const float Surface = geoground::LerpF(Other.HeightA, Other.HeightB, static_cast<float>(T));
-					if (Surface >= Low && Surface <= High)
-					{
-						return true;
-					}
-				}
-				return false;
-			};
-			std::vector<float> Roofs(Points.size());
-			for (size_t i = 0; i < Points.size(); ++i)
-			{
-				const Vec2 Side(-Dirs[i].Y, Dirs[i].X);
-				// (the lowest ground over the road and its two sides: the roof has to be under all of it)
-				const float Ground = std::min(GroundHeight(Points[i]), std::min(GroundHeight(Points[i] + Side * Half), GroundHeight(Points[i] - Side * Half)));
-				Roofs[i] = std::max(std::min(Heights[i] + TubeHeight, Ground - 30.0f), Heights[i] + MinTube);
-			}
-			for (size_t i = 0; i + 1 < Points.size(); ++i)
-			{
-				const Vec2 LA(-Dirs[i].Y, Dirs[i].X), LB(-Dirs[i + 1].Y, Dirs[i + 1].X);
-				const float ZA = Heights[i], ZB = Heights[i + 1], TopA = Roofs[i], TopB = Roofs[i + 1];
-				// (another level within a shell's height of this one counts too: stacked tunnels leave loose slivers of shell between them)
-				const float Low = std::min(ZA, ZB) - TubeHeight, High = std::max(TopA, TopB) + TubeHeight;
-				const Vec2 LeftA = Points[i] + LA * Half, LeftB = Points[i + 1] + LB * Half;
-				const Vec2 RightA = Points[i] - LA * Half, RightB = Points[i + 1] - LB * Half;
-				const Vec3f Side(float(LA.X), float(LA.Y), 0.0f);
-				// a wall quad stays unless a road passes through it (not at its ends: the next piece of the same tunnel starts there)
-				auto Blocked = [&](const Vec2& A, const Vec2& B) { return RoadThrough((A + B) * 0.5, Low, High) || RoadThrough(A * 0.75 + B * 0.25, Low, High) || RoadThrough(A * 0.25 + B * 0.75, Low, High); };
-				if (!Blocked(LeftA, LeftB))
-				{
-					DoubleQuad(P(LeftA, ZA - 50.0f), P(LeftB, ZB - 50.0f), P(LeftB, TopB), P(LeftA, TopA), -Side);
-				}
-				if (!Blocked(RightA, RightB))
-				{
-					DoubleQuad(P(RightA, ZA - 50.0f), P(RightB, ZB - 50.0f), P(RightB, TopB), P(RightA, TopA), Side);
-				}
-				// the roof in three strips across: a road under only one of them takes only that one away
-				for (int32_t Strip = 0; Strip < 3; ++Strip)
-				{
-					const float F0 = Strip / 3.0f, F1 = (Strip + 1) / 3.0f;
-					const Vec2 A0 = LeftA + (RightA - LeftA) * F0, A1 = LeftA + (RightA - LeftA) * F1;
-					const Vec2 B0 = LeftB + (RightB - LeftB) * F0, B1 = LeftB + (RightB - LeftB) * F1;
-					if (!Blocked((A0 + A1) * 0.5, (B0 + B1) * 0.5))
-					{
-						DoubleQuad(P(A0, TopA), P(B0, TopB), P(B1, TopB), P(A1, TopA), Vec3f(0, 0, -1));
-					}
-				}
-			}
-			++Tunnels;
-		}
+		// tunnels
+		// (one closed shell for each set of tunnel roads that join underground: TunnelShell.h)
+		std::vector<std::pair<size_t, size_t>> LampCorners, FloorCorners;
+		const int32_t Tunnels = BuildTunnelShells(*Roads, GroundHeight, Mesh, Options.Log, &Out.TunnelLamps, &LampCorners, &FloorCorners, &Out.ClearTunnels);
 		if (Tunnels > 0 && Options.Log)
 		{
 			Options.Log(georoads::Format("[Buildings] %d tunnels (a portal where one comes out of the ground)", Tunnels));
 		}
 		Mesh.Colors.resize(FirstWorks, Vec4f{ 1, 1, 1, 1 });
 		Mesh.Colors.resize(Mesh.Positions.size(), Vec4f{ 0.0f, 0.5f, 0.6f, 1.0f });
+		// (a tunnel's lamps: G 1, which the buildings' shader lights up)
+		for (const auto& Range : FloorCorners)
+		{
+			for (size_t v = Range.first; v < Range.second && v < Mesh.Colors.size(); ++v)
+			{
+				Mesh.Colors[v] = Vec4f{ 0.0f, 0.8f, 0.6f, 1.0f };	// (G 0.8: a tunnel's floor, dark paving)
+			}
+		}
+		for (const auto& Range : LampCorners)
+		{
+			for (size_t v = Range.first; v < Range.second && v < Mesh.Colors.size(); ++v)
+			{
+				Mesh.Colors[v] = Vec4f{ 0.0f, 1.0f, 0.6f, 1.0f };
+			}
+		}
 	}
 }

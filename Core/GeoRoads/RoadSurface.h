@@ -39,8 +39,9 @@ namespace georoads
 			int32_t Edge = -1;
 		};
 
-		/** Height of the owner's own centreline nearest the point (the reference other roads must be close to) */
-		float OwnHeight(const Vec2& Point, int32_t Owner) const;
+		/** Height of the owner's own centreline nearest the point (the reference other roads must be close to); Across: how far the
+		 *  point is from that centreline (cm) */
+		float OwnHeight(const Vec2& Point, int32_t Owner, double* Across = nullptr) const;
 
 		const std::vector<int32_t>* Near(const Vec2& Point) const;
 

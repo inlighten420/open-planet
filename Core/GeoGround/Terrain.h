@@ -17,6 +17,7 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -29,8 +30,10 @@ namespace geoground
 	struct RoadBake
 	{
 		float CanopyHeight = 0.0f;	// cm
-		std::map<std::pair<int64_t, int32_t>, std::vector<float>> Heights;	// (way id, part) -> cm, one per road point
-		std::map<std::pair<int64_t, int32_t>, std::pair<double, double>> Starts;	// (way id, part) -> first point, lat/lon
+		// (a road piece by its way and its place in the network: the same map and road code build the same network, in the
+		// same order, and one way's pieces can't be told apart by their part once the layout has split and merged them)
+		std::map<std::pair<int64_t, int32_t>, std::vector<float>> Heights;	// (way id, piece) -> cm, one per road point
+		std::map<std::pair<int64_t, int32_t>, std::pair<double, double>> Starts;	// (way id, piece) -> first point, lat/lon
 	};
 
 	struct TerrainOptions
@@ -70,9 +73,10 @@ namespace geoground
 		void BuildMasks(const georoads::OsmData& Data);
 
 		/** Gives every road real heights: sampled, forest-corrected, then the whole network solved together. With a bake
-		 *  that matches every road piece, its heights are used instead and nothing is solved. Ramps the solve cannot fit are
-		 *  given a longer line beside their road (RerouteRamps) and everything solved once more (bRerouted: that second time). */
-		void ComputeRoadProfiles(georoads::RoadGraph& Graph, const RoadBake* Bake = nullptr, bool bRerouted = false) const;
+		 *  that matches every road piece, its heights are used instead and nothing is solved. Solved once: the road lines are
+		 *  final before it (the places built to their templates, RoadPlaces.h), and nothing moves them after. True when the heights
+		 *  came from the bake (it fitted every road piece), false when they were solved. */
+		bool ComputeRoadProfiles(georoads::RoadGraph& Graph, const RoadBake* Bake = nullptr) const;
 
 		/** How far the elevation data reads above the ground in forest (cm), measured by ComputeRoadProfiles */
 		float GetCanopyHeight() const { return CanopyHeight; }
@@ -98,6 +102,11 @@ namespace geoground
 		/** Final ground height (cm): elevation with lakes below their surface, shaped to the roads the way they're built */
 		float GroundHeight(const Vec2& Position) const;
 
+		/** The lowest this ground and its roads get in a box (cm); false where the box is all outside it. For the far
+		 *  horizon, which may be nowhere above them (HorizonOptions::BuiltLowest). Worked out a 100 m square at a time, the
+		 *  first time each is asked for, and kept. */
+		bool LowestIn(const Box2& Box, float& OutLowest) const;
+
 		/** Whether a point is covered by a road corridor (the ground seen there is GroundHeight, at road detail) */
 		bool InCorridor(const Vec2& Position) const;
 
@@ -113,9 +122,6 @@ namespace geoground
 		/** The piece's vegetation map, once built (Vegetation.h): the ground's colour then carries how thick the trees
 		 *  and shrubs are in its alpha (1 - cover: 1 bare, 0 closed forest), for the far-off canopy */
 		const VegetationMap* Vegetation = nullptr;
-
-		/** RAM held by the masks, road segments and their grids (bytes) */
-		int64_t DataBytes() const;
 
 		/** One ground chunk with the road corridors in it; Near = 10 m grid, otherwise 50 m */
 		/** (bPlain: a coarse chunk without the road corridors, for far off where no 3D roads are drawn: its grid's
@@ -190,6 +196,11 @@ namespace geoground
 		std::vector<float> ForestDepth;
 		std::vector<uint16_t> BuildingCount;
 		bool IsTown(const Vec2& Position) const;
+
+		/** Building outlines, and which of them touch each mask cell: for the roads that run under one */
+		std::vector<std::vector<Vec2>> Footprints;
+		std::unordered_map<uint64_t, std::vector<int32_t>> FootprintCells;
+		bool UnderBuilding(const Vec2& Position) const;
 		float CanopyAt(const Vec2& Position) const;
 		mutable float CanopyHeight = 0.0f;
 
@@ -205,11 +216,16 @@ namespace geoground
 			float Reach = 0.0f;		// how far beyond the verge its cuttings/embankments reach (cm)
 			float CutSlope = 0.67f;	// rise per unit distance of its cuttings
 			bool bBridge = false;	// a deck: the ground only has to stay clear below it
+			int32_t From = 0, To = 1;	// the road's points it runs between (the points between them say nothing more: GroundLine)
 			float Kerb = 0.0f;		// in town: a kerb this high (cm) at its edge
 		};
 		static constexpr double SegmentCell = 5000.0;
 		std::vector<RoadSegment> Segments;
 		std::unordered_map<uint64_t, std::vector<int32_t>> SegmentGrid;
+
+		/** The squares LowestIn has worked out */
+		mutable std::mutex LowestGuard;
+		mutable std::unordered_map<uint64_t, float> LowestCells;
 
 		/** The same segments (not bridges) by the road itself only, in finer cells, for "is there road surface here?" */
 		static constexpr double RoadCell = 2000.0;

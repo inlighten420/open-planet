@@ -9,6 +9,7 @@
 #include "GeoGround/Terrain.h"
 #include "GeoPlaces/Areas.h"
 #include "GeoRoads/Projection.h"
+#include "GeoRoads/RoadPlaces.h"
 #include "GeoRoads/RoadSurface.h"
 #include "GeoRoads/RoadSweep.h"
 #include "GeoWorld/Piece.h"
@@ -60,6 +61,7 @@
 #include <vector>
 #include <deque>
 #include <map>
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -223,7 +225,58 @@ namespace
 	/** A Core mesh as one surface of a Godot mesh. The axes swap changes handedness, so each triangle's corners go the
 	 *  other way round to stay front-facing. */
 	// (bLook: the texture coordinates and the corners' colours as they are, for a shader: the buildings' look)
-	void AddSurface(const Ref<ArrayMesh>& Out, const geoground::MeshData& Mesh, bool bColours, const Ref<Material>& With, bool bLook = false)
+	void AddSurface(const Ref<ArrayMesh>& Out, const geoground::MeshData& Mesh, bool bColours, const Ref<Material>& With, bool bLook = false);
+
+	/** A distant block's ground as one mesh for each of its chunks (4 x 4, [x * 4 + y]; MinX, MinY: the block's corner in the
+	 *  mesh's own cm). The block is very coarse ground (250 m squares) and stood over a road in a cutting. Drawn as one mesh
+	 *  it stayed until all 16 of its chunks were in, up to 40 s in Monaco: "a land spawned on top of the road" (the owner,
+	 *  2026-11-21). In parts, each goes the moment its own chunk is in. */
+	using BlockParts = std::array<Ref<ArrayMesh>, 16>;
+	BlockParts SplitBlock(const geoground::MeshData& Mesh, double MinX, double MinY)
+	{
+		const int32_t Per = geoground::Terrain::ChunksPerBlock;
+		std::array<geoground::MeshData, 16> Parts;
+		std::array<std::unordered_map<int32_t, int32_t>, 16> Moved;
+		const bool bNormals = Mesh.Normals.size() == Mesh.Positions.size(), bUVs = Mesh.UVs.size() == Mesh.Positions.size(), bColours = Mesh.Colors.size() == Mesh.Positions.size();
+		for (size_t t = 0; t + 2 < Mesh.Indices.size(); t += 3)
+		{
+			const auto& A = Mesh.Positions[size_t(Mesh.Indices[t])];
+			const auto& B = Mesh.Positions[size_t(Mesh.Indices[t + 1])];
+			const auto& C = Mesh.Positions[size_t(Mesh.Indices[t + 2])];
+			const int32_t X = std::clamp(int32_t(std::floor(((double(A.X) + B.X + C.X) / 3.0 - MinX) / geoground::Terrain::ChunkSize)), 0, Per - 1);
+			const int32_t Y = std::clamp(int32_t(std::floor(((double(A.Y) + B.Y + C.Y) / 3.0 - MinY) / geoground::Terrain::ChunkSize)), 0, Per - 1);
+			const size_t Part = size_t(X * Per + Y);
+			geoground::MeshData& To = Parts[Part];
+			for (size_t k = 0; k < 3; ++k)
+			{
+				const int32_t From = Mesh.Indices[t + k];
+				const auto Found = Moved[Part].find(From);
+				int32_t Index = Found != Moved[Part].end() ? Found->second : -1;
+				if (Index < 0)
+				{
+					Index = int32_t(To.Positions.size());
+					Moved[Part][From] = Index;
+					To.Positions.push_back(Mesh.Positions[size_t(From)]);
+					if (bNormals) { To.Normals.push_back(Mesh.Normals[size_t(From)]); }
+					if (bUVs) { To.UVs.push_back(Mesh.UVs[size_t(From)]); }
+					if (bColours) { To.Colors.push_back(Mesh.Colors[size_t(From)]); }
+				}
+				To.Indices.push_back(Index);
+			}
+		}
+		BlockParts Out;
+		for (size_t i = 0; i < Parts.size(); ++i)
+		{
+			if (!Parts[i].Indices.empty())
+			{
+				Out[i].instantiate();
+				AddSurface(Out[i], Parts[i], true, Ref<Material>());
+			}
+		}
+		return Out;
+	}
+
+	void AddSurface(const Ref<ArrayMesh>& Out, const geoground::MeshData& Mesh, bool bColours, const Ref<Material>& With, bool bLook)
 	{
 		if (Mesh.Indices.empty())
 		{
@@ -618,7 +671,10 @@ struct GeodriveWorld::State
 	bool bFollowLand = true;	// the road style (for the next piece built)
 	bool bKerbs = true;
 	bool bTruth = false;	// (the truth test: roads solved without the LiDAR, see dump_roads)
+	bool bAlignRoads = false;	// (the road builder: New, for the next piece built)
 	bool bScanRoads = false;	// scan every road of each piece built (debug)
+	bool bSkinRoads = false;	// the road surface as one skin per level (GeoMesh/RoadSkin.h), for the next piece built
+	bool bRoadsOnly = false;	// only the roads are solid (no ground, buildings or tunnel tubes), and the scan scores the road on its own
 	Materials Paints;
 
 	// --- the drive ---
@@ -694,10 +750,12 @@ struct GeodriveWorld::State
 	struct Block
 	{
 		MeshInstance3D* Node = nullptr;
+		// its ground, a part for each of its chunks (BlockParts): each goes as soon as its own chunk is in
+		std::array<MeshInstance3D*, 16> Parts{};
 		bool bDetail = false;	// split into chunks near the focus
 		Vec2 Anchor;
-		// its mesh, made on a worker (one took up to 95 ms on the main thread: a stutter as each piece's came in)
-		std::future<Ref<ArrayMesh>> Job;
+		// its meshes, made on a worker (one took up to 95 ms on the main thread: a stutter as each piece's came in)
+		std::future<BlockParts> Job;
 		bool bBuilding = false;
 		Vec2 JobAnchor;
 	};
@@ -1079,8 +1137,48 @@ struct GeodriveWorld::State
 		Request.bFollowLand = bFollowLand;
 		Request.bKerbs = bKerbs;
 		Request.bTruth = bTruth;
+		Request.bAlignRoads = bAlignRoads;
 		Request.bScanRoads = bScanRoads;
+		Request.bRoadsOnly = bRoadsOnly;
+		Request.bSkinRoads = bSkinRoads;
 		Request.ParallelFor = georoads::ThreadsParallelFor;
+		// (road solves kept in Cache/roads: a big interchange is solved once, with the time it needs, then read back)
+		const std::filesystem::path SolveDir = std::filesystem::u8path(CacheDir) / "roads";
+		Request.ReadRoadSolve = [SolveDir](const std::string& Key, std::vector<uint8_t>& Out)
+		{
+			std::ifstream File(SolveDir / (Key + ".roadbin"), std::ios::binary);
+			if (!File)
+			{
+				return false;
+			}
+			Out.assign(std::istreambuf_iterator<char>(File), std::istreambuf_iterator<char>());
+			return !Out.empty();
+		};
+		Request.WriteRoadSolve = [SolveDir](const std::string& Key, const std::vector<uint8_t>& Bytes)
+		{
+			std::error_code Ignored;
+			std::filesystem::create_directories(SolveDir, Ignored);
+			const std::filesystem::path Final = SolveDir / (Key + ".roadbin"), Part = SolveDir / (Key + ".roadbin.part");
+			{
+				std::ofstream File(Part, std::ios::binary | std::ios::trunc);
+				File.write(reinterpret_cast<const char*>(Bytes.data()), static_cast<std::streamsize>(Bytes.size()));
+				if (!File)
+				{
+					return;
+				}
+			}
+			std::filesystem::rename(Part, Final, Ignored);	// (whole or not at all: a half-written one is never read)
+			// (the solves this one replaces: the same box, solved by another build or with other heights)
+			const std::string Box = Key.substr(0, Key.find('-') + 1);
+			for (const std::filesystem::directory_entry& Entry : std::filesystem::directory_iterator(SolveDir, Ignored))
+			{
+				const std::string Name = Entry.path().filename().string();
+				if (Name.rfind(Box, 0) == 0 && Name != Final.filename().string())
+				{
+					std::filesystem::remove(Entry.path(), Ignored);
+				}
+			}
+		};
 		State* Self = this;
 		Request.Log = [Self](const std::string& Line) { Self->Log(Line); };
 		if (bStart)
@@ -1410,6 +1508,7 @@ void GeodriveWorld::_bind_methods()
 	ClassDB::bind_method(D_METHOD("get_removed_plant_count"), &GeodriveWorld::get_removed_plant_count);
 	ClassDB::bind_method(D_METHOD("get_removed_buildings"), &GeodriveWorld::get_removed_buildings);
 	ClassDB::bind_method(D_METHOD("ground_height", "position"), &GeodriveWorld::ground_height);
+	ClassDB::bind_method(D_METHOD("tunnel_lamps_near", "position", "radius"), &GeodriveWorld::tunnel_lamps_near);
 	ClassDB::bind_method(D_METHOD("collision_status", "position"), &GeodriveWorld::collision_status);
 	ClassDB::bind_static_method("GeodriveWorld", D_METHOD("areas"), &GeodriveWorld::areas);
 	ADD_PROPERTY(PropertyInfo(Variant::STRING, "cache_dir"), "set_cache_dir", "get_cache_dir");
@@ -1450,8 +1549,15 @@ void GeodriveWorld::_bind_methods()
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "follow_land"), "set_follow_land", "get_follow_land");
 	ClassDB::bind_method(D_METHOD("set_kerbs", "on"), &GeodriveWorld::set_kerbs);
 	ClassDB::bind_method(D_METHOD("set_truth", "on"), &GeodriveWorld::set_truth);
+	ClassDB::bind_method(D_METHOD("set_aligned_roads", "on"), &GeodriveWorld::set_aligned_roads);
 	ClassDB::bind_method(D_METHOD("get_kerbs"), &GeodriveWorld::get_kerbs);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "kerbs"), "set_kerbs", "get_kerbs");
+	ClassDB::bind_method(D_METHOD("set_skin_roads", "on"), &GeodriveWorld::set_skin_roads);
+	ClassDB::bind_method(D_METHOD("get_skin_roads"), &GeodriveWorld::get_skin_roads);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "skin_roads"), "set_skin_roads", "get_skin_roads");
+	ClassDB::bind_method(D_METHOD("set_roads_only", "on"), &GeodriveWorld::set_roads_only);
+	ClassDB::bind_method(D_METHOD("get_roads_only"), &GeodriveWorld::get_roads_only);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "roads_only"), "set_roads_only", "get_roads_only");
 	ClassDB::bind_method(D_METHOD("set_scan_roads", "on"), &GeodriveWorld::set_scan_roads);
 	ClassDB::bind_method(D_METHOD("get_scan_roads"), &GeodriveWorld::get_scan_roads);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "scan_roads"), "set_scan_roads", "get_scan_roads");
@@ -1474,11 +1580,16 @@ void GeodriveWorld::set_follow_land(bool bOn) { World->bFollowLand = bOn; }
 bool GeodriveWorld::get_follow_land() const { return World->bFollowLand; }
 void GeodriveWorld::set_kerbs(bool bOn) { World->bKerbs = bOn; }
 void GeodriveWorld::set_truth(bool bOn) { World->bTruth = bOn; }
+void GeodriveWorld::set_aligned_roads(bool bOn) { World->bAlignRoads = bOn; }
 bool GeodriveWorld::get_kerbs() const { return World->bKerbs; }
 void GeodriveWorld::set_view_distance(double Metres) { World->ViewDistance = std::clamp(Metres, 1000.0, 100000.0); }
 double GeodriveWorld::get_view_distance() const { return World->ViewDistance; }
 void GeodriveWorld::set_detail_distance(double Metres) { World->DetailDistance = std::clamp(Metres, 2000.0, 15000.0); }
 double GeodriveWorld::get_detail_distance() const { return World->DetailDistance; }
+void GeodriveWorld::set_skin_roads(bool bOn) { World->bSkinRoads = bOn; }
+bool GeodriveWorld::get_skin_roads() const { return World->bSkinRoads; }
+void GeodriveWorld::set_roads_only(bool bOn) { World->bRoadsOnly = bOn; }
+bool GeodriveWorld::get_roads_only() const { return World->bRoadsOnly; }
 void GeodriveWorld::set_scan_roads(bool bOn) { World->bScanRoads = bOn; }
 bool GeodriveWorld::get_scan_roads() const { return World->bScanRoads; }
 
@@ -1862,6 +1973,26 @@ void GeodriveWorld::_process(double Delta)
 			}
 		}
 		std::set<Cell> DetailBlocks;
+		auto PutBlock = [this, &S](State::Block& B, const Cell& Key, const BlockParts& Meshes)
+		{
+			B.Node = memnew(MeshInstance3D);	// (no mesh of its own: its parts are its children)
+			B.Node->set_name(vformat("Distant_%d_%d", Key.first, Key.second));
+			for (size_t i = 0; i < Meshes.size(); ++i)
+			{
+				B.Parts[i] = nullptr;
+				if (Meshes[i].is_valid())
+				{
+					MeshInstance3D* Part = memnew(MeshInstance3D);
+					Part->set_name(vformat("Part_%d", int32_t(i)));
+					Part->set_material_override(S.Paints.Ground);
+					Part->set_layer_mask(1u << 14);
+					Part->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
+					Part->set_mesh(Meshes[i]);
+					B.Node->add_child(Part);
+					B.Parts[i] = Part;
+				}
+			}
+		};
 		for (const auto& Entry : BlockSource)
 		{
 			const Cell& Key = Entry.first;
@@ -1876,23 +2007,18 @@ void GeodriveWorld::_process(double Delta)
 			{
 				if (B.Node)
 				{
-					B.Node->queue_free();
+					B.Node->queue_free();	// (its parts go with it)
 					B.Node = nullptr;
+					B.Parts.fill(nullptr);
 				}
 				continue;
 			}
 			if (!B.Node && !B.bBuilding && bLoading)
 			{
 				// (loading: at once, behind the loading screen, so the far land is all there when it lifts)
-				Ref<ArrayMesh> Mesh;
-				Mesh.instantiate();
-				AddSurface(Mesh, Entry.second->Core->DistantBlocks.at(Key), true, Ref<Material>());
-				B.Node = memnew(MeshInstance3D);
-				B.Node->set_name(vformat("Distant_%d_%d", Key.first, Key.second));
-				B.Node->set_material_override(S.Paints.Ground);
-				B.Node->set_layer_mask(1u << 14);
-				B.Node->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
-				B.Node->set_mesh(Mesh);
+				const BlockParts Mesh = SplitBlock(Entry.second->Core->DistantBlocks.at(Key), Entry.second->Core->LocalX(Key.first * geoground::Terrain::ChunksPerBlock) * Size,
+					Entry.second->Core->LocalY(Key.second * geoground::Terrain::ChunksPerBlock) * Size);
+				PutBlock(B, Key, Mesh);
 				B.Anchor = Entry.second->Core->Origin;
 				B.Node->set_position(S.At(B.Anchor));
 				add_child(B.Node);
@@ -1903,9 +2029,8 @@ void GeodriveWorld::_process(double Delta)
 				B.Job = std::async(std::launch::async, [From, Key]() mutable
 				{
 					LowerPriority();
-					Ref<ArrayMesh> Mesh;
-					Mesh.instantiate();
-					AddSurface(Mesh, From->Core->DistantBlocks.at(Key), true, Ref<Material>());
+					BlockParts Mesh = SplitBlock(From->Core->DistantBlocks.at(Key), From->Core->LocalX(Key.first * geoground::Terrain::ChunksPerBlock) * geoground::Terrain::ChunkSize,
+						From->Core->LocalY(Key.second * geoground::Terrain::ChunksPerBlock) * geoground::Terrain::ChunkSize);
 					From.reset();	// (on this thread, if it's the piece's last hold: see the plant maps' job)
 					return Mesh;
 				});
@@ -1915,15 +2040,10 @@ void GeodriveWorld::_process(double Delta)
 			}
 			if (!B.Node && B.bBuilding && B.Job.wait_for(std::chrono::seconds(0)) == std::future_status::ready && !OverBudget())
 			{
-				const Ref<ArrayMesh> Mesh = B.Job.get();
+				const BlockParts Mesh = B.Job.get();
 				B.bBuilding = false;
 				--BlockJobs;
-				B.Node = memnew(MeshInstance3D);
-				B.Node->set_name(vformat("Distant_%d_%d", Key.first, Key.second));
-				B.Node->set_material_override(S.Paints.Ground);
-				B.Node->set_layer_mask(1u << 14);
-				B.Node->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
-				B.Node->set_mesh(Mesh);
+				PutBlock(B, Key, Mesh);
 				B.Anchor = B.JobAnchor;
 				B.Node->set_position(S.At(B.Anchor));
 				add_child(B.Node);
@@ -2015,7 +2135,7 @@ void GeodriveWorld::_process(double Delta)
 					bPrebuilt = true;
 				}
 			}
-			C.Job = std::async(std::launch::async, [From, Key, bNear, bPlain, Prebuilt, bPrebuilt]() mutable -> Made
+			C.Job = std::async(std::launch::async, [From, Key, bNear, bPlain, Prebuilt, bPrebuilt, bRoadsOnly = S.bRoadsOnly]() mutable -> Made
 			{
 				LetGoHere Release{ From };
 				LowerPriority();
@@ -2033,7 +2153,7 @@ void GeodriveWorld::_process(double Delta)
 				Out.Triangles = int64_t(Mesh.Indices.size() / 3);
 				Out.Mesh.instantiate();
 				AddSurface(Out.Mesh, Mesh, true, Ref<Material>());
-				if (bNear)
+				if (bNear && !bRoadsOnly)	// (roads only: nothing of the ground is solid, so a hole in the road lets the car through)
 				{
 					FaceBuckets Buckets;
 					AddFaces(Mesh, Buckets);
@@ -2043,7 +2163,8 @@ void GeodriveWorld::_process(double Delta)
 			});
 		}
 
-		// a block shows until all its chunks are in; then it goes (no hole while they come)
+		// each part of a block shows until its own chunk is in; then it goes (no hole while they come, and none of its coarse
+		// ground left standing over the chunk's roads). The parts outside every piece go when all the others have
 		for (auto& Entry : S.Blocks)
 		{
 			State::Block& B = Entry.second;
@@ -2051,19 +2172,31 @@ void GeodriveWorld::_process(double Delta)
 			{
 				continue;
 			}
+			const int32_t Per = geoground::Terrain::ChunksPerBlock;
 			bool bCovered = B.bDetail;
-			for (int32_t dx = 0; dx < geoground::Terrain::ChunksPerBlock && bCovered; ++dx)
+			std::array<int8_t, 16> In{};	// 1 its chunk is in, 0 not yet, -1 no piece has it
+			for (int32_t dx = 0; dx < Per; ++dx)
 			{
-				for (int32_t dy = 0; dy < geoground::Terrain::ChunksPerBlock && bCovered; ++dy)
+				for (int32_t dy = 0; dy < Per; ++dy)
 				{
-					const Cell Key(Entry.first.first * geoground::Terrain::ChunksPerBlock + dx, Entry.first.second * geoground::Terrain::ChunksPerBlock + dy);
+					const Cell Key(Entry.first.first * Per + dx, Entry.first.second * Per + dy);
 					bool bWhole = false;
 					if (!S.ChoosePiece(Key, bWhole))
 					{
+						In[size_t(dx * Per + dy)] = -1;
 						continue;
 					}
 					const auto Found = S.Chunks.find(Key);
-					bCovered = Found != S.Chunks.end() && Found->second.Node;
+					const bool bIn = B.bDetail && Found != S.Chunks.end() && Found->second.Node;
+					In[size_t(dx * Per + dy)] = bIn ? 1 : 0;
+					bCovered = bCovered && bIn;
+				}
+			}
+			for (size_t i = 0; i < B.Parts.size(); ++i)
+			{
+				if (B.Parts[i])
+				{
+					B.Parts[i]->set_visible(In[i] < 0 ? !bCovered : In[i] == 0);
 				}
 			}
 			B.Node->set_visible(!bCovered);
@@ -2139,7 +2272,7 @@ void GeodriveWorld::_process(double Delta)
 			const Cell Key = W.second;
 			const Materials Paints = S.Paints;
 			const auto Removed = S.Removed;
-			T.Job = std::async(std::launch::async, [From, Key, Paints, Removed]() mutable -> Made
+			T.Job = std::async(std::launch::async, [From, Key, Paints, Removed, bRoadsOnly = S.bRoadsOnly]() mutable -> Made
 			{
 				LetGoHere Release{ From };
 				LowerPriority();
@@ -2183,6 +2316,10 @@ void GeodriveWorld::_process(double Delta)
 				FaceBuckets Buckets;
 				for (const geoground::MeshData* Solid : { &M.Roads[0], &M.Roads[1], &M.Roads[2], &M.Buildings })
 				{
+					if (bRoadsOnly && Solid == &M.Buildings)
+					{
+						continue;	// (roads only: buildings and tunnel tubes aren't solid)
+					}
 					AddFaces(*Solid, Buckets);
 					Out.Triangles += int64_t(Solid->Indices.size() / 3);
 				}
@@ -2410,6 +2547,28 @@ void GeodriveWorld::_process(double Delta)
 				Options.Radius = Radius;
 				Options.Spacing = std::max(20000.0, Radius / 160.0);	// ~320 points across, however far
 				Options.Holes = std::move(Holes);
+				// never above the built ground or its roads, where the two overlap (the pieces stay while it is made: PlantPieces)
+				{
+					std::vector<std::pair<const geoground::Terrain*, Vec2>> Built;
+					for (const PiecePtr& P : S.Pieces)
+					{
+						Built.push_back({ &*P->Core->Ground, P->Core->Origin });
+					}
+					Options.BuiltLowest = [Built](const geoground::Box2& Box, float& OutLowest)
+					{
+						bool bAny = false;
+						for (const auto& One : Built)
+						{
+							float Lowest = 0.0f;
+							if (One.first->LowestIn(geoground::Box2(Box.Min - One.second, Box.Max - One.second), Lowest))
+							{
+								OutLowest = bAny ? std::min(OutLowest, Lowest) : Lowest;
+								bAny = true;
+							}
+						}
+						return bAny;
+					};
+				}
 				S.bHorizonJob = true;
 				S.HorizonGeneration = S.Generation;
 				S.HorizonJobCentre = Here;
@@ -2462,6 +2621,34 @@ void GeodriveWorld::_process(double Delta)
 			if (!is_solid_at(S.Focus))
 			{
 				bPending = true;
+			}
+			// (GEODRIVE_READYWATCH=1: what the area is still waiting for, once a second)
+			if (bPending && std::getenv("GEODRIVE_READYWATCH"))
+			{
+				static double LastSaid = 0.0;
+				if (Now - LastSaid > 1.0)
+				{
+					LastSaid = Now;
+					int32_t ChunksOut = 0, ChunksNoNode = 0, ChunksBuilding = 0, TilesOut = 0;
+					for (const Want& W : Wanted)
+					{
+						if (W.Distance < StartFillRadius)
+						{
+							const auto Found = S.Chunks.find(W.Key);
+							ChunksOut += Found == S.Chunks.end() ? 1 : 0;
+							ChunksNoNode += Found != S.Chunks.end() && !Found->second.Node ? 1 : 0;
+							ChunksBuilding += Found != S.Chunks.end() && Found->second.bBuilding ? 1 : 0;
+						}
+					}
+					for (const auto& W : WantedTiles)
+					{
+						const auto Found = S.Tiles.find(W.second);
+						TilesOut += (W.first < StartFillRadius) && (Found == S.Tiles.end() || !Found->second.bLoaded) ? 1 : 0;
+					}
+					UtilityFunctions::print(vformat("Geodrive: [ReadyWatch] %.1f s: %d chunks wanted (%d not started, %d without a node, %d building), %d tiles wanted (%d not loaded), solid under the focus: %s",
+						Now - S.StartedAt, int(Wanted.size()), ChunksOut, ChunksNoNode, ChunksBuilding, int(WantedTiles.size()), TilesOut,
+						is_solid_at(S.Focus) ? "yes" : "no"));
+				}
 			}
 			if (bPending)
 			{
@@ -2745,9 +2932,10 @@ bool GeodriveWorld::dump_roads(const String& Path) const
 		for (size_t e = 0; e < Roads.Edges.size(); ++e)
 		{
 			const georoads::RoadEdge& Edge = Roads.Edges[e];
-			Out += (e ? ",\n" : "") + georoads::Format("{\"id\": %d, \"name\": %s, \"highway\": %s, \"layer\": %d, \"bridge\": %d, \"tunnel\": %d, \"oneway\": %d, \"half\": %.2f, \"from\": %d, \"to\": %d, \"points\": [",
-				int32_t(e), Quoted(Edge.Name).c_str(), Quoted(Edge.Highway).c_str(), Edge.Layer, Edge.bBridge ? 1 : 0, Edge.bTunnel ? 1 : 0, Edge.bOneway ? 1 : 0,
-				Edge.HalfWidth / 100.0, Edge.StartNode, Edge.EndNode);
+			Out += (e ? ",\n" : "") + georoads::Format("{\"id\": %d, \"name\": %s, \"highway\": %s, \"layer\": %d, \"bridge\": %d, \"tunnel\": %d, \"oneway\": %d, \"median\": %.2f, \"half\": %.2f, \"roundabout\": %d, \"template\": %d, \"giveway\": %d, \"role\": \"%s\", \"bend\": \"%s\", \"from\": %d, \"to\": %d, \"points\": [",
+				int32_t(e), Quoted(Edge.Name).c_str(), Quoted(Edge.Highway).c_str(), Edge.Layer, Edge.bBridge ? 1 : 0, Edge.bTunnel ? 1 : 0, Edge.bOneway ? 1 : 0, Edge.Median / 100.0,
+				Edge.HalfWidth / 100.0, Edge.bRoundabout ? 1 : 0, static_cast<int32_t>(Edge.Template), (Edge.bGivesWayAtStart ? 1 : 0) | (Edge.bGivesWayAtEnd ? 2 : 0),
+				georoads::RoleName(Edge.Role), georoads::BendName(Edge.Bend), Edge.StartNode, Edge.EndNode);
 			for (size_t i = 0; i < Edge.Points.size(); ++i)
 			{
 				double Lat = 0.0, Lon = 0.0;
@@ -2767,7 +2955,8 @@ bool GeodriveWorld::dump_roads(const String& Path) const
 			const auto& Node = Roads.Nodes[n];
 			double Lat = 0.0, Lon = 0.0;
 			S.Projection.ToLatLon(Node.Position + Core.Origin, Lat, Lon);
-			Out += (n ? ",\n" : "") + georoads::Format("{\"id\": %d, \"lat\": %.6f, \"lon\": %.6f, \"height\": %.2f, \"roads\": [", int32_t(n), Lat, Lon, Node.Height / 100.0);
+			Out += (n ? ",\n" : "") + georoads::Format("{\"id\": %d, \"lat\": %.6f, \"lon\": %.6f, \"height\": %.2f, \"place\": \"%s\", \"built\": %d, \"roads\": [", int32_t(n), Lat, Lon,
+				Node.Height / 100.0, georoads::PlaceName(Node.Place), Node.bBuilt ? 1 : 0);
 			for (size_t k = 0; k < Node.Edges.size(); ++k)
 			{
 				Out += (k ? ", " : "") + std::to_string(Node.Edges[k]);
@@ -2792,7 +2981,8 @@ bool GeodriveWorld::dump_roads(const String& Path) const
 			UtilityFunctions::print(String("Geodrive: [Sweep] ") + String::utf8(Car.Name.c_str()) + vformat(": %d ceilings, %d bellies, %d noses, %d tails, %d climbs",
 				Counts[0], Counts[1], Counts[2], Counts[3], Counts[4]));
 		}
-		// the road mesh round a place (GEODRIVE_DUMPTRIS=lat,lon,metres): its triangles, to see what the roads really cover
+		// the road mesh round a place (GEODRIVE_DUMPTRIS=lat,lon,metres): its triangles, to see what the roads really cover (and how
+		// much they lean: Tools/road_lean.py)
 		Out += "],\n\"tris\": [\n";
 		if (const char* Window = std::getenv("GEODRIVE_DUMPTRIS"))
 		{
@@ -2803,7 +2993,8 @@ bool GeodriveWorld::dump_roads(const String& Path) const
 				int32_t Listed = 0;
 				geomesh::RoadMeshes Meshes;
 				geomesh::MeshOptions MeshOptions;
-geomesh::BuildRoads(Roads, Meshes, MeshOptions);
+				MeshOptions.bSkin = S.bSkinRoads;	// (the surface the game built: stitched parts or one skin)
+				geomesh::BuildRoads(Roads, Meshes, MeshOptions);
 				{
 					for (int32_t Which = 0; Which < 4; ++Which)
 					{
@@ -2820,9 +3011,14 @@ geomesh::BuildRoads(Roads, Meshes, MeshOptions);
 							{
 								continue;
 							}
-							Out += georoads::Format("%s[%d, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %.2f, %d]", Listed++ ? ",\n" : "", Which,
-								(V[0]->X - Centre.X) / 100.0, (V[0]->Y - Centre.Y) / 100.0, V[0]->Z / 100.0, (V[1]->X - Centre.X) / 100.0, (V[1]->Y - Centre.Y) / 100.0, V[1]->Z / 100.0,
-								(V[2]->X - Centre.X) / 100.0, (V[2]->Y - Centre.Y) / 100.0, V[2]->Z / 100.0, t / 3 < Mesh.Tags.size() ? Mesh.Tags[t / 3] : -1);
+							// (each corner as latitude, longitude and height, as the roads' points: no frame to guess)
+							double Lat[3], Lon[3];
+							for (int32_t k = 0; k < 3; ++k)
+							{
+								S.Projection.ToLatLon(Vec2(V[k]->X, V[k]->Y) + Core.Origin, Lat[k], Lon[k]);
+							}
+							Out += georoads::Format("%s[%d, %.7f, %.7f, %.2f, %.7f, %.7f, %.2f, %.7f, %.7f, %.2f, %d]", Listed++ ? ",\n" : "", Which,
+								Lat[0], Lon[0], V[0]->Z / 100.0, Lat[1], Lon[1], V[1]->Z / 100.0, Lat[2], Lon[2], V[2]->Z / 100.0, t / 3 < Mesh.Tags.size() ? Mesh.Tags[t / 3] : -1);
 						}
 					}
 				}
@@ -3139,6 +3335,26 @@ double GeodriveWorld::ground_height(const Vector3& Position) const
 	return Piece ? Piece->Core->Ground->GroundHeight(P - Piece->Core->Origin) / 100.0 : 0.0;
 }
 
+PackedVector3Array GeodriveWorld::tunnel_lamps_near(const Vector3& Position, double Radius) const
+{
+	PackedVector3Array Out;
+	const State& S = *World;
+	const Vec2 P = S.Drive(Position);
+	const double Reach = Radius * 100.0;
+	for (const PiecePtr& Piece : S.Pieces)
+	{
+		const Vec2 Local = P - Piece->Core->Origin;
+		for (const geoground::Vec3f& Lamp : Piece->Core->TunnelLamps)
+		{
+			if (std::abs(Lamp.X - Local.X) < Reach && std::abs(Lamp.Y - Local.Y) < Reach && std::abs(Lamp.Z / 100.0 - Position.y) < Radius)
+			{
+				Out.push_back(S.Render(Vec2(Lamp.X, Lamp.Y) + Piece->Core->Origin, Lamp.Z));
+			}
+		}
+	}
+	return Out;
+}
+
 String GeodriveWorld::collision_status(const Vector3& Position) const
 {
 	const State& S = *World;
@@ -3305,6 +3521,8 @@ Array GeodriveWorld::road_points(const Vector3& Position, double Radius) const
 		Road["layer"] = Edge.Layer;
 		Road["tunnel"] = Edge.bTunnel;
 		Road["bridge"] = Edge.bBridge;
+		Road["oneway"] = Edge.bOneway;
+		Road["median"] = Edge.Median / 100.0f;
 		Road["half"] = Edge.HalfWidth / 100.0;
 		Road["from"] = Edge.StartNode;
 		Road["to"] = Edge.EndNode;

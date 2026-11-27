@@ -2,8 +2,13 @@
 
 #include "Piece.h"
 
+#include "RoadBake.h"
 #include "TileArchive.h"
 #include "GeoMesh/RoadMesh.h"
+#include "GeoRoads/RoadApart.h"
+#include "GeoRoads/RoadMeet.h"
+#include "GeoRoads/RoadMerge.h"
+#include "GeoRoads/RoadPlates.h"
 #include "GeoRoads/RoadNetwork.h"
 #include "GeoRoads/RoadSeams.h"
 #include "GeoRoads/RoadSurface.h"
@@ -13,6 +18,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <unordered_map>
 
 namespace geoworld
@@ -111,6 +117,33 @@ namespace geoworld
 			}
 			Touched.clear();
 			First = Last;
+		}
+	}
+
+	namespace PieceImpl
+	{
+		/** The name a piece's stored road solve goes by: its box, then (after a "-") everything else it was solved with: the
+		 *  road style, the truth test, the height data and map, the forest canopy it was given, and the road code that solved it.
+		 *  Each a hash in hex, so a new solve for the same box replaces the old one (the host deletes those) */
+		std::string RoadSolveKey(const PieceRequest& R, const Piece& P, float ForcedCanopy)
+		{
+			auto Hash = [](const std::string& Text)
+			{
+				uint64_t Value = 1469598103934665603ull;	// (FNV-1a)
+				for (const unsigned char C : Text)
+				{
+					Value = (Value ^ C) * 1099511628211ull;
+				}
+				return Format("%016llx", static_cast<unsigned long long>(Value));
+			};
+			const std::string Box = Format("%.6f %.6f %.6f %.6f|%d", P.South, P.West, P.North, P.East, R.bTruth ? 1 : 0);
+			std::string Text = Box + Format("|%d|%zu|%.0f|%d|", R.bFollowLand ? 1 : 0, R.RegionSize, ForcedCanopy, R.bAlignRoads ? 1 : 0);
+			for (const geoground::Archive& A : R.HeightArchives)
+			{
+				Text += A.Name + ":" + std::to_string(A.Size) + "|";
+			}
+			Text += georoads::RoadsBuildStamp();
+			return Hash(Box).substr(0, 8) + "-" + Hash(Text);
 		}
 	}
 
@@ -323,6 +356,8 @@ namespace geoworld
 		NetworkOptions.Country = R.Country;
 		NetworkOptions.Log = R.Log;
 		NetworkOptions.Land = &LandWays;
+		NetworkOptions.bAlign = R.bAlignRoads;
+		NetworkOptions.ParallelFor = ParallelFor;
 		georoads::RoadGraph Graph;
 		georoads::BuildRoadGraph(RoadWays, Graph, NetworkOptions);
 		RoadWays = georoads::OsmData();
@@ -330,8 +365,84 @@ namespace geoworld
 		Stage("Road heights");
 		// (the truth test: the roads as they would come out without the fine heights; the ground after keeps them, to measure by)
 		P->Raster->bIgnoreFine = R.bTruth && P->bUsedLidar;
-		Ground.ComputeRoadProfiles(Graph);
+		// (a solve stored from before, when it fits; else solved afresh with the time a big interchange needs, and stored)
+		// (GEODRIVE_NOSTORE=1: for trying a solver setting, which the stored solve's name does not cover: two runs with different
+		// settings read the same stored solve and looked identical)
+		const bool bStore = R.ReadRoadSolve && R.WriteRoadSolve && !std::getenv("GEODRIVE_NOSTORE");
+		const std::string SolveKey = bStore ? PieceImpl::RoadSolveKey(R, *P, Ground.ForcedCanopy) : std::string();
+		geoground::RoadBake Stored;
+		bool bHaveStored = false;
+		if (bStore)
+		{
+			std::vector<uint8_t> Bytes;
+			geotile::RoadBake Raw;
+			if (R.ReadRoadSolve(SolveKey, Bytes) && geotile::DecodeRoads(Bytes.data(), Bytes.size(), Raw))
+			{
+				Stored.CanopyHeight = static_cast<float>(Raw.CanopyCm);
+				for (const geotile::BakedRoad& Road : Raw.Roads)
+				{
+					const std::pair<int64_t, int32_t> Way(Road.WayId, static_cast<int32_t>(Road.Part));
+					std::vector<float>& Heights = Stored.Heights[Way];
+					for (const int32_t Height : Road.Heights)
+					{
+						Heights.push_back(static_cast<float>(Height));
+					}
+					Stored.Starts[Way] = { Road.Start.Lat * 1.0e-7, Road.Start.Lon * 1.0e-7 };
+				}
+				bHaveStored = true;
+			}
+			Ground.Options.Heights.StackBudget = R.StoredSolveSeconds;
+		}
+		const bool bFromStore = Ground.ComputeRoadProfiles(Graph, bHaveStored ? &Stored : nullptr);
+		if (bStore && !bFromStore)
+		{
+			geotile::RoadBake Raw;
+			Raw.Style = R.bFollowLand ? 1 : 0;
+			Raw.CanopyCm = static_cast<int32_t>(std::lround(Ground.GetCanopyHeight()));
+			bool bWhole = true;
+			for (size_t EdgeIndex = 0; EdgeIndex < Graph.Edges.size(); ++EdgeIndex)
+			{
+				const georoads::RoadEdge& Edge = Graph.Edges[EdgeIndex];
+				bWhole &= !Edge.Points.empty() && Edge.Points.size() == Edge.Heights.size();
+				if (!bWhole)
+				{
+					break;
+				}
+				geotile::BakedRoad Road;
+				Road.WayId = Edge.WayId;
+				Road.Part = static_cast<uint32_t>(EdgeIndex);	// (its place in the network: RoadBake)
+				double Lat, Lon;
+				Local.ToLatLon(Edge.Points[0], Lat, Lon);
+				Road.Start = { static_cast<int32_t>(std::lround(Lat * 1.0e7)), static_cast<int32_t>(std::lround(Lon * 1.0e7)) };
+				for (const float Height : Edge.Heights)
+				{
+					Road.Heights.push_back(static_cast<int32_t>(std::lround(Height)));
+				}
+				Raw.Roads.push_back(std::move(Road));
+			}
+			if (bWhole)
+			{
+				const std::vector<uint8_t> Bytes = geotile::EncodeRoads(Raw);
+				R.WriteRoadSolve(SolveKey, Bytes);
+				Log(Format("[Heights] road solve stored for next time (%d road pieces, %.0f KB)", static_cast<int32_t>(Raw.Roads.size()), Bytes.size() / 1024.0));
+			}
+			else
+			{
+				Log("[Heights] road solve not stored: a road piece without heights");
+			}
+		}
 		P->Raster->bIgnoreFine = false;
+		// (side roads take the main road's height on its tarmac: on the final heights, stored or solved, never stored itself)
+		// (the junction builder, each junction of a kind it knows built as one plate,
+		// every road locked onto it; the rest keep the rule above)
+		std::vector<uint8_t> Plated;
+		// (the levels, from above: two roads stay apart sideways until they are apart in height, RoadApart.h. Before the junctions,
+		// which read the roads' lines)
+		// (the on-ramps and off-ramps first, RoadMerge.h: the road through keeps its line, the ramp is laid onto it.)
+		georoads::MergeRamps(Graph, Log);
+		georoads::PartRoads(Graph, Log);
+		georoads::BuildJunctionPlates(Graph, Plated, Log);
+		georoads::MeetMainRoads(Graph, Log, Plated.empty() ? nullptr : &Plated);
 		if (R.Previous && R.Previous->Roads && !R.PinnedCells.empty())
 		{
 			const georoads::SeamStats Seam = georoads::JoinSeams(Graph, *R.Previous->Roads, R.PinnedCells, Size, 40000.0, ParallelFor,
@@ -360,6 +471,7 @@ namespace geoworld
 		MeshOptions.bYellowCentre = R.Country.Style == georoads::RoadStyle::US;
 		MeshOptions.ParallelFor = ParallelFor;
 		MeshOptions.Log = R.Log;
+		MeshOptions.bSkin = R.bSkinRoads;
 		std::vector<geomesh::JunctionArea> JunctionAreas;	// (kept for the buildings, after the road meshes are filed away)
 		{
 			geomesh::RoadMeshes RoadMeshes;
@@ -369,7 +481,7 @@ namespace geoworld
 			JunctionAreas = std::move(RoadMeshes.Junctions);
 			if (R.bScanRoads)
 			{
-				ScanRoads(*P->Roads, { &RoadMeshes.Roads[0], &RoadMeshes.Roads[1], &RoadMeshes.Roads[2] }, Ground, ParallelFor, R.bUK, P->Scan);
+				ScanRoads(*P->Roads, { &RoadMeshes.Roads[0], &RoadMeshes.Roads[1], &RoadMeshes.Roads[2] }, Ground, ParallelFor, R.bUK, P->Scan, R.bRoadsOnly);
 				P->bScanned = true;
 				for (const std::string& Line : RoadScanSummary(*P->Roads, Ground, P->Scan))
 				{
@@ -393,6 +505,7 @@ namespace geoworld
 			}
 		}
 		Lap("road meshes");
+		int32_t ClearTunnels = 0, ClearBuildings = 0;
 		Stage("Buildings");
 		{
 			geomesh::BuildingMeshes Buildings;
@@ -400,6 +513,9 @@ namespace geoworld
 			geomesh::BuildBuildings(LandWays, [&Ground](const Vec2& Point) { return Ground.GroundHeight(Point); }, Buildings, P->Roads.get(), MeshOptions);
 			P->NumBuildings = Buildings.NumBuildings;
 			P->Outlines = std::move(Buildings.Outlines);
+			P->TunnelLamps = std::move(Buildings.TunnelLamps);
+			ClearTunnels = Buildings.ClearTunnels;
+			ClearBuildings = Buildings.ClearBuildings;
 			std::map<Cell, geoground::MeshData> Split;
 			SplitIntoTiles(Buildings.Buildings, Size, Split);
 			for (auto& Entry : Split)
@@ -552,6 +668,10 @@ namespace geoworld
 			Lap("start ground");
 		}
 
+		// (one line for everything found in a road's space, RoadSpace.h; each builder's own [Clear] line says where)
+		Log(Format("[Clear] in a road's space, this map: tunnel shells %d places (left out), buildings %d places (listed), ground %d triangles left out "
+			"(the squares round the start), plants none (%lld cells near roads kept clear before planting)",
+			ClearTunnels, ClearBuildings, int32_t(Ground.GroundRemoved.load()), P->Vegetation ? static_cast<long long>(P->Vegetation->ClearedOnRoads) : 0LL));
 		P->Summary = Format("%d roads, %d junctions, %d buildings", int32_t(P->Roads->Edges.size()), P->NumJunctions, P->NumBuildings);
 		Log(Format("[Piece] %d built in %.1f s (%s): %s", R.Number, Elapsed(), Steps.c_str(), P->Summary.c_str()));
 		return P;

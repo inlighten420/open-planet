@@ -79,7 +79,7 @@ namespace georoads
 		const Numbering& Unknowns;
 		ParallelForFn ParallelFor;
 		LogFn Log;
-		std::vector<StuckRoad>* Stuck = nullptr;	// (out, optional: the ramps it could not fit)
+		double Budget = 4.0;	// (s: HeightOptions::StackBudget)
 	};
 
 	/**

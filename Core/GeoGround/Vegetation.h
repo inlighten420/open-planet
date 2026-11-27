@@ -59,6 +59,7 @@ namespace geoground
 		std::vector<uint8_t> Room;
 		static constexpr float RoomScale = 4.0f, RoomZero = 64.0f;
 		bool bFromSatellite = false;
+		int64_t ClearedOnRoads = 0;	// cells kept clear of plants within a road's edge and 2.5 m, before any was planted
 
 		bool IsValid() const { return Width > 0 && Height > 0; }
 		/** The four values at a point (bilinear between cells; 0-1), and the class of the cell it's in */

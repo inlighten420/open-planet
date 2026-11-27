@@ -59,6 +59,11 @@ namespace georoads
 		/** The land's ways (optional): a street lined by buildings is measured between them for its width */
 		const OsmData* Land = nullptr;
 
+		/** The road builder: Old lays the map's lines as drawn (its corners on arcs); New lays every street as a designed
+		 *  alignment first (RoadAlign.h, docs/ROAD_ALIGNMENT_PLAN.md) */
+		bool bAlign = false;
+		ParallelForFn ParallelFor;
+
 		LogFn Log;
 	};
 

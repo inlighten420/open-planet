@@ -1,5 +1,7 @@
 // Geodrive for Godot - AGPL-3.0 (see LICENSE)
 
+#include <cstdlib>
+#include <string>
 #include "geodrive_car.h"
 #include "geodrive_aircraft.h"
 #include "geodrive_structure.h"

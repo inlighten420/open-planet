@@ -38,6 +38,9 @@ namespace geomesh
 		/** North America's lines (MUTCD): the centre line yellow, edge lines white, a one-way road's left edge yellow */
 		bool bYellowCentre = false;
 
+		/** The road surface as one skin per level (RoadSkin.h) instead of ribbons, junction fans, plates, gap paving and caps */
+		bool bSkin = false;
+
 		/** The junction areas the road meshes made, so buildings keep out of them (BuildBuildings only) */
 		const std::vector<JunctionArea>* Junctions = nullptr;
 
@@ -69,6 +72,9 @@ namespace geomesh
 	/** Road ribbons, junction surfaces, skirts, gap paving, dead-end caps and markings (edge Heights must be filled) */
 	void BuildRoads(const RoadGraph& Graph, RoadMeshes& Out, const MeshOptions& Options);
 
+	/** The kerb radius (cm) a road of this class asks for at a junction; 0: none (motorways keep their sharp gores) */
+	double KerbRadiusOf(const std::string& Highway);
+
 	/** Every corner of road meshes takes its height from the shared surface (positions stay where they are) */
 	void ApplySurface(const georoads::RoadSurface& Surface, MeshData& Mesh, float Offset, const georoads::ParallelForFn& ParallelFor);
 
@@ -93,6 +99,8 @@ namespace geomesh
 	{
 		MeshData Buildings;	// (each building's triangles tagged with its outline's number; galleries and tubes -1)
 		std::vector<BuildingOutline> Outlines;
+		std::vector<geoground::Vec3f> TunnelLamps;	// where each tunnel lamp's light is (TunnelShell.h)
+		int32_t ClearTunnels = 0, ClearBuildings = 0;	// places a tunnel's shell / a building stood in a road's space (RoadSpace.h)
 		int32_t NumBuildings = 0;
 		int32_t NumRaisedBuildings = 0;		// standing over the ground: bridging a street, a canopy, a carport
 		int32_t NumBuildingsCut = 0;		// fitted round a road: a passage under it, or the top taken off under a bridge

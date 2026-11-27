@@ -49,6 +49,52 @@ namespace georoads
 		Loose,		// compacted, gravel, dirt, ground, sand
 	};
 
+	/** The templates a road can be built from (RoadPlaces.h): the kind of place it is part of, where its shape clearly fits one */
+	enum class RoadTemplate : uint8_t
+	{
+		None,			// built by the general method
+		Roundabout,		// a ring: level all round, a circle where the map drew one
+		DualRoad,		// a dual carriageway as one road with a median (RoadCarriageways.h)
+	};
+
+	/** What a junction is (RoadPlaces.h TagPlaces), told from the map before anything is built: the tag picks its template */
+	enum class PlaceKind : uint8_t
+	{
+		None,			// not a junction: a road's end, or one road carrying on into the next
+		TJunction,		// three roads on one level: one straight through, the other meeting it near square
+		Crossroads,		// four roads on one level: one straight through, the others meeting it near square
+		Roundabout,		// on a roundabout's ring
+		OffRamp,		// a one-way road leaving a more important road in a narrow V
+		OnRamp,			// a one-way road joining a more important road in a narrow V
+		OnDualRoad,		// a road joining a dual carriageway (one road with a median)
+		DualRoadEnd,	// where a dual carriageway's two halves part, or come together
+		Fork,			// three or four roads on one level, one straight through, a two-way road meeting it at a slant (or one bigger than it)
+		SlipLane,		// three or four roads on one level, one straight through, a one-way road leaving or joining it at a slant (cutting a corner)
+		NoRoadThrough,	// three or four roads on one level, none carrying straight on through (a Y, a bend with a road off it)
+		LevelsMeet,		// roads on different levels meeting (in a tunnel, on a bridge, another layer)
+		Busy,			// five roads or more
+	};
+
+	/** What part a road plays (RoadPlaces.h TagPlaces), told from the map before anything is built */
+	enum class RoadRole : uint8_t
+	{
+		Plain,		// a road of its own
+		DualRoad,	// part of a dual carriageway: one of its halves as the map draws it (one road with a median once built)
+		Ring,		// a roundabout's ring
+		Ramp,		// an off-ramp or an on-ramp
+		SlipLane,	// a one-way road cutting the corner of a junction
+	};
+
+	/** The sharpest bend along a road (RoadPlaces.h TagPlaces), by its radius */
+	enum class BendKind : uint8_t
+	{
+		Straight,	// nowhere tighter than 1000 m
+		Gentle,		// 200 to 1000 m
+		Bend,		// 50 to 200 m
+		Tight,		// 20 to 50 m
+		Hairpin,	// under 20 m, or turning back on itself (135 degrees or more within 50 m)
+	};
+
 	/** A drivable road between two nodes */
 	struct RoadEdge
 	{
@@ -66,6 +112,10 @@ namespace georoads
 		float ShoulderLeft = 0.0f;
 		float ShoulderRight = 0.0f;
 
+		/** A strip down the middle no lane uses (cm across): a dual carriageway's median, its two halves built as one road
+		 *  (RoadCarriageways.h). The lanes going each way are beside it, the travelled width less it shared between them */
+		float Median = 0.0f;
+
 		Surface Kind = Surface::Asphalt;
 		int32_t Layer = 0;
 		bool bOneway = false;
@@ -77,17 +127,36 @@ namespace georoads
 		/** An open gallery over it (tunnel=avalanche_protector) */
 		bool bGallery = false;
 
+		/** Under a roof: a passage through a building (tunnel=building_passage) or covered=yes. The height data over it is the
+		 *  roof, never the road */
+		bool bCovered = false;
+
 		/** A tunnel through the ground: its heights run straight between its portals */
 		bool bTunnel = false;
 
 		/** Part of a roundabout's ring (junction=roundabout): every road joining it levels out before it */
 		bool bRoundabout = false;
+		/** The template it was built from, if any */
+		RoadTemplate Template = RoadTemplate::None;
+		/** A side road at a T-junction or crossroads built to its template, at its start or its end: it gives way to the road
+		 *  through there and lands on it level (its class's landing, RoadDesign.h) */
+		bool bGivesWayAtStart = false;
+		bool bGivesWayAtEnd = false;
+		/** Its part in the network, and its sharpest bend (its tags) */
+		RoadRole Role = RoadRole::Plain;
+		BendKind Bend = BendKind::Straight;
 
 		/** The OSM highway class ("trunk", "residential", "motorway_link"...) */
 		std::string Highway;
 
 		/** Speed limit from the maxspeed tag (km/h), or 0 when untagged */
 		float SpeedKmh = 0.0f;
+
+		/** The headroom the map gives under anything over it (maxheight, cm), or 0 when untagged: a low bridge's road */
+		float MaxHeight = 0.0f;
+
+		/** No lorries (hgv=no): the road need only take a van */
+		bool bNoLorries = false;
 
 		/** Street name (or road number) */
 		std::string Name;
@@ -96,8 +165,12 @@ namespace georoads
 		int64_t WayId = 0;
 		int32_t WayPart = 0;
 
-		/** A ramp given a longer line than the map's to fit its rules (RerouteRamps): how far its join moved (cm, 0: as mapped) */
-		float Rerouted = 0.0f;
+		/** The junction plate it is locked onto at its start and at its end (RoadGraph::Plates; -1: none), and its mouth there:
+		 *  how far along it from that end the plate reaches (cm). Up to its mouth its heights are the plate's (RoadPlates.h) */
+		int32_t PlateAtStart = -1;
+		int32_t PlateAtEnd = -1;
+		float MouthAtStart = 0.0f;
+		float MouthAtEnd = 0.0f;
 
 		/** Where a road carries straight on as a wider or narrower one (no junction), the two ease into each other instead
 		 *  of stepping: at this end it's wider (+) or narrower by this much (cm of half width, and of each shoulder),
@@ -155,12 +228,28 @@ namespace georoads
 
 		/** Height above sea level (cm), filled by the road height solver */
 		float Height = 0.0f;
+
+		/** What junction it is, and whether it was built to that kind's template (else by the general method) */
+		PlaceKind Place = PlaceKind::None;
+		bool bBuilt = false;
+	};
+
+	/** A junction built as one plate (RoadPlates.h): flat, tilted, the one surface of the whole junction */
+	struct RoadPlate
+	{
+		Vec2 Origin;
+		/** Its height at Origin (cm) and its slope east and north (cm per cm) */
+		float Height = 0.0f;
+		Vec2 Tilt;
+
+		float HeightAt(const Vec2& P) const { return Height + static_cast<float>(Dot(P - Origin, Tilt)); }
 	};
 
 	struct RoadGraph
 	{
 		std::vector<RoadNode> Nodes;
 		std::vector<RoadEdge> Edges;
+		std::vector<RoadPlate> Plates;
 	};
 
 	/** Runs Body(i) for every i in [0, Count), maybe on several threads at once (each i on its own: no order) */

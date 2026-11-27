@@ -15,5 +15,7 @@ if not exist "%HERE%obj\lib\miniz.obj" (
     "%Z%\common\*.c" "%Z%\compress\*.c" "%Z%\decompress\*.c" "%Z%\dictBuilder\*.c" "%M%\miniz.c" >nul || exit /b 1
 )
 
-cl /nologo /O2 /MT /EHsc /std:c++17 /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I"%CORE%\GeoTiles" /I"%CORE%" /I"%Z%" /I"%M%" /I"%HERE%third_party\json" ^
-  /Fo"%HERE%obj\\" /Fe"%HERE%bin\geotile.exe" "%HERE%src\*.cpp" "%CORE%\GeoTiles\*.cpp" "%CORE%\GeoRoads\*.cpp" "%CORE%\GeoGround\*.cpp" "%CORE%\GeoMesh\*.cpp" "%HERE%obj\lib\*.obj" || exit /b 1
+rem (Clipper2 and CDT, for the road skin: Core\third_party, see their VERSION.txt)
+set C2=%CORE%\third_party\clipper2
+cl /nologo /O2 /MT /EHsc /std:c++17 /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I"%CORE%\GeoTiles" /I"%CORE%" /I"%Z%" /I"%M%" /I"%HERE%third_party\json" /I"%C2%\include" /I"%CORE%\third_party\cdt\include" ^
+  /Fo"%HERE%obj\\" /Fe"%HERE%bin\geotile.exe" "%HERE%src\*.cpp" "%CORE%\GeoTiles\*.cpp" "%CORE%\GeoRoads\*.cpp" "%CORE%\GeoGround\*.cpp" "%CORE%\GeoMesh\*.cpp" "%C2%\src\*.cpp" "%HERE%obj\lib\*.obj" || exit /b 1

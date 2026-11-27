@@ -1,6 +1,8 @@
 // Geodrive Core - AGPL-3.0 (see LICENSE)
 
 #include "RoadMesh.h"
+#include "GeoRoads/RoadGeometry.h"
+#include "RoadSkin.h"
 #include "GeoRoads/RoadStacks.h"
 
 #include <algorithm>
@@ -28,8 +30,9 @@ namespace geomesh
 		constexpr float SkirtDepth = 150.0f;
 
 		/** Over another road a deck is only as thick as the room allows: a truck (cm) and a little air must fit under its
-		 *  skirts, down to a thin slab at the least */
-		constexpr float TruckHeight = 450.0f, TruckAir = 10.0f, ThinSkirt = 30.0f;
+		 *  skirts, down to a thin slab at the least, and never a thick one: what room there is beyond that is headroom, not
+		 *  deck (a tunnel ramp 5.7 m under a road has 5.1 m to drive in, not 4.6) */
+		constexpr float TruckHeight = 450.0f, TruckAir = 10.0f, ThinSkirt = 30.0f, ThickestSkirt = 60.0f;
 		/** A thin deck follows the road under it within this reach (cm) */
 		constexpr float ThinReach = 3000.0f;
 
@@ -127,9 +130,6 @@ namespace geomesh
 		/** Gaps between roads running side by side narrower than this are paved over (cm): mapped as separate lines,
 		 *  they're really one tarred area. Wider gaps are real medians or islands. */
 		constexpr double MaxGap = 300.0;
-
-		/** Between the two halves of a dual carriageway the median is paved up to this wide (cm), for now */
-		constexpr double MaxMedianGap = 600.0;
 
 		/** The gap is measured this often along a road's edge (cm), between roads at most this far apart in height (cm)
 		 *  and at most ~30 degrees apart in direction */
@@ -314,7 +314,7 @@ namespace geomesh
 			Vec2 TrimDirection;
 		};
 
-		uint64_t CellKey(int32_t X, int32_t Y) { return (static_cast<uint64_t>(static_cast<uint32_t>(X)) << 32) | static_cast<uint32_t>(Y); }
+		using georoads::CellKey;
 
 		/** Paves narrow gaps (under 3 m) between roads running side by side at the same level */
 		void FillGaps(const RoadGraph& Graph, const georoads::RoadSurface& Surface, MeshData& Out, const MeshOptions& Options, const georoads::ParallelForFn& ParallelFor)
@@ -336,7 +336,7 @@ namespace geomesh
 					geoground::Box2 Box;
 					Box += Edge.Points[i];
 					Box += Edge.Points[i + 1];
-					Box = Box.ExpandBy(Edge.HalfWidth + MaxMedianGap);
+					Box = Box.ExpandBy(Edge.HalfWidth + MaxGap);
 					for (int32_t X = geoground::FloorToInt(Box.Min.X / Cell); X <= geoground::FloorToInt(Box.Max.X / Cell); ++X)
 					{
 						for (int32_t Y = geoground::FloorToInt(Box.Min.Y / Cell); Y <= geoground::FloorToInt(Box.Max.Y / Cell); ++Y)
@@ -398,7 +398,7 @@ namespace geomesh
 								const float OwnHeight = Surface.Height(Own, EdgeIndex);
 
 								bool bFound = false;
-								double BestGap = MaxMedianGap;
+								double BestGap = MaxGap;
 								Vec2 Other;
 								int32_t OtherEdge = -1;
 								const auto Nearby = Grid.find(CellKey(geoground::FloorToInt(Own.X / Cell), geoground::FloorToInt(Own.Y / Cell)));
@@ -430,8 +430,7 @@ namespace geomesh
 											continue;
 										}
 										const double Gap = georoads::Distance(OnLine, Own) - Neighbour.HalfWidth;
-										const bool bMedian = Edge.bOneway && Neighbour.bOneway && georoads::Dot(CD.Normal(), Along) < -MinGapAlignment;
-										if (Gap <= 5.0 || Gap >= (bMedian ? MaxMedianGap : MaxGap) || Gap >= BestGap)
+										if (Gap <= 5.0 || Gap >= MaxGap || Gap >= BestGap)
 										{
 											continue;
 										}
@@ -519,7 +518,7 @@ namespace geomesh
 						if (D < Nearest)
 						{
 							Nearest = D;
-							Hang = std::clamp(Room.second - RoadMeshImpl::TruckHeight - RoadMeshImpl::TruckAir, RoadMeshImpl::ThinSkirt, Depth);
+							Hang = std::clamp(Room.second - RoadMeshImpl::TruckHeight - RoadMeshImpl::TruckAir, RoadMeshImpl::ThinSkirt, std::min(Depth, RoadMeshImpl::ThickestSkirt));
 						}
 					}
 				}
@@ -1495,9 +1494,16 @@ namespace geomesh
 		Lap("dead ends");
 		BuildMarkings(Graph, SharedSurface, StartTrim, EndTrim, Out.Markings[0], Out.Markings[1], Options);
 		Lap("markings");
+		if (Options.bSkin)
+		{
+			BuildSkin(Graph, Out, Options);
+			Lap("one skin");
+		}
 		if (Options.Log)
 		{
 			Options.Log("[Roads] build steps: " + Steps);
 		}
 	}
+
+	double KerbRadiusOf(const std::string& Highway) { return RoadMeshImpl::KerbRadius(Highway); }
 }

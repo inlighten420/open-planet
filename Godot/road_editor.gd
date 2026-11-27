@@ -18,7 +18,9 @@
 #   G: the roads coloured by height (blue low to red high, as the road diagram) or by how steep they are (green flat,
 #   yellow 6%, orange 10%, red 15% or more)
 #   1 ground  2 buildings and tunnels  3 trees  4 water: hide / show
-#   Ctrl+Z undo   Ctrl+Y (or Ctrl+Shift+Z) redo   Ctrl+C copy the edits
+#   Shift+click a road: pick it (cyan; again: unpick)   X: clear the picked roads
+#   Ctrl+Z undo   Ctrl+Y (or Ctrl+Shift+Z) redo   Ctrl+C copy a report on the picked roads (ids, names, heights, how they lie against
+#   each other) and the edits: paste it to us, or F6 sends it
 extends Node3D
 
 const REACH := 50.0	# m round the camera whose roads are fetched
@@ -45,6 +47,7 @@ var _roads := {}	# id -> {"info": Dictionary from road_points, "points": PackedV
 var _at_junction := {}	# junction id -> [[road id, 0 for its start or 1 for its end]]
 var _fetched_at := Vector3.INF
 var _grab := {}	# {"road": id, "index": i} while a point is held or picked
+var _selected: Array = []	# (Shift+click: the roads picked to copy, in the order picked; Ctrl+C copies a report on them)
 var _dragging := false
 var _undo: Array = []
 var _redo: Array = []
@@ -254,7 +257,7 @@ func _draw() -> void:
 	# the edited roads at their width, so it shows where they would lie against the ground and the buildings
 	var wide := []
 	for id in _roads:
-		if _edited(id) or (not _grab.is_empty() and _grab["road"] == id):
+		if _edited(id) or (not _grab.is_empty() and _grab["road"] == id) or _selected.has(id):
 			wide.append(id)
 	if not wide.is_empty():
 		ribbons.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
@@ -275,7 +278,7 @@ func _draw() -> void:
 				right.append(p[i] + Vector3.UP * 0.1 + n * half * mitre)
 			for i in p.size() - 1:
 				for v in [left[i], right[i], right[i + 1], left[i], right[i + 1], left[i + 1]]:
-					ribbons.surface_set_color(Color(1.0, 0.55, 0.1, 0.45))
+					ribbons.surface_set_color(Color(0.1, 0.85, 1.0, 0.5) if _selected.has(id) and not _edited(id) else Color(1.0, 0.55, 0.1, 0.45))
 					ribbons.surface_add_vertex(v)
 		ribbons.surface_end()
 	var multi := _handles.multimesh
@@ -327,12 +330,13 @@ func _panel_text() -> String:
 		else "G colours: height, blue %.1f m to red %.1f m above the sea" % [_low, _high])
 	head += "\n" + legend
 	if not _help:
-		return "%s\n%d roads edited%s\n%s" % [head, edited, held, _status]
+		return "%s\n%d roads edited, %d picked%s\n%s" % [head, edited, _selected.size(), held, _status]
 	var shown := []
 	for key in LAYERS:
 		shown.append("%s %s %s" % [OS.get_keycode_string(key), LAYERS[key][0], "hidden" if _hidden.get(key, false) else "shown"])
 	return "\n".join([head,
 		"Hold right mouse: look round    WASD: move    E / Q: up / down    Shift: faster",
+		"Shift+click a road: pick it to copy (again: unpick)    X: clear the picked roads    Ctrl+C: copy a report on them",
 		"Left-click a point and drag: move it (a road's end moves its junction too)",
 		"Double-click a road between points: add a point    Delete: remove the picked point",
 		"Wheel or PgUp / PgDn: picked point up / down 25 cm (Shift: 1 m)    K: smooth the picked road",
@@ -340,8 +344,8 @@ func _panel_text() -> String:
 		"L: make the picked road flow (straight runs, even bends and slope, in line with the roads at its ends; L again: smoother)",
 		"- / =: picked road narrower / wider (Shift: 2 m)    Ctrl + wheel or Ctrl + PgUp / PgDn: the whole picked road up / down",
 		"   ".join(shown),
-		"Ctrl+Z undo    Ctrl+Y redo    Ctrl+C copy the edits (and save them beside your pictures), then %s: send them to us" % Controls.text("send"),
-		"%d roads edited%s" % [edited, held], _status])
+		"Ctrl+Z undo    Ctrl+Y redo    Ctrl+C copy the picks and edits (saved beside your pictures), then %s: send them to us" % Controls.text("send"),
+		"%d roads edited, %d picked%s" % [edited, _selected.size(), held], _status])
 
 
 func _named(info: Dictionary) -> String:
@@ -389,6 +393,18 @@ func handle(event: InputEvent) -> bool:
 			if event.pressed and event.double_click:
 				_insert_at(event.position, eye)
 				return true
+			if event.pressed and event.shift_pressed:
+				var road := _pick_road(event.position, eye)
+				if road >= 0:
+					if _selected.has(road):
+						_selected.erase(road)
+					else:
+						_selected.append(road)
+					_status = "%d road%s picked: Ctrl+C copies a report on them (X: clear them)." % [_selected.size(), "" if _selected.size() == 1 else "s"]
+				else:
+					_status = "No road there: Shift+click right on a road."
+				_draw()
+				return true
 			if event.pressed:
 				var hit := _pick(event.position, eye)
 				_grab = hit
@@ -424,6 +440,11 @@ func handle(event: InputEvent) -> bool:
 			return true
 		if event.echo:
 			return (event.keycode == KEY_PAGEUP or event.keycode == KEY_PAGEDOWN) and _held_raise(event)
+		if event.keycode == KEY_X:
+			_selected.clear()
+			_status = "Picked roads cleared."
+			_draw()
+			return true
 		if event.keycode == KEY_H:
 			_help = not _help
 			return true
@@ -497,6 +518,26 @@ func _raise_road(by: float) -> void:
 	r["points"] = p
 	_status = "%s raised %+.2f m between its junctions (move an end to move a junction)." % [_named(r["info"]), by]
 	_draw()
+
+
+# The road whose line is nearest the mouse (a Shift+click): -1 when none is close
+func _pick_road(at: Vector2, eye: Camera3D) -> int:
+	var best := -1
+	var best_d := PICK_PIXELS * 1.5
+	for id in _roads:
+		var p: PackedVector3Array = _roads[id]["points"]
+		for i in p.size() - 1:
+			var a := p[i] + LIFT
+			var b := p[i + 1] + LIFT
+			if eye.is_position_behind(a) or eye.is_position_behind(b) or minf(a.distance_to(camera.global_position), b.distance_to(camera.global_position)) > HANDLE_REACH * 1.5:
+				continue
+			var sa := eye.unproject_position(a)
+			var sb := eye.unproject_position(b)
+			var d := at.distance_to(Geometry2D.get_closest_point_to_segment(at, sa, sb))
+			if d < best_d:
+				best_d = d
+				best = id
+	return best
 
 
 func _pick(at: Vector2, eye: Camera3D) -> Dictionary:
@@ -818,8 +859,67 @@ func self_test() -> void:
 	_raise_road(0.5)
 	_flow()
 	_draw()
+	# (and the three roads nearest picked, as Shift+click does: the report on them is printed)
+	var near := _roads.keys()
+	near.sort_custom(func(a, b): return (_roads[a]["points"] as PackedVector3Array)[0].distance_to(camera.global_position) < (_roads[b]["points"] as PackedVector3Array)[0].distance_to(camera.global_position))
+	_selected = near.slice(0, 3)
 	_copy()
 	print("Geodrive: [RoadEdit] %d roads round the camera; moved road %d point %d (undone and redone); %s" % [_roads.size(), hit["road"], hit["index"], _status])
+	print(_selection_report())
+
+
+# What was picked (Shift+click), as text to paste into a chat: each road's id, name, class, level, width and length, the junctions
+# it joins and the OSM way it comes from, its end heights and its steepest slope, then how each two of them lie against each other
+# (the closest they come, sideways and in height). The same facts as the road diagram's "Copy for Claude"
+func _selection_report() -> String:
+	var kept := []
+	for id in _selected:
+		if _roads.has(id):
+			kept.append(id)
+	if kept.is_empty():
+		return ""
+	var here: PackedFloat64Array = world.to_lat_lon(camera.global_position)
+	var lines := ["Open-Planet %s roads picked (%d) near %.6f, %.6f" % [GameSettings.VERSION, kept.size(), here[0], here[1]]]
+	for n in kept.size():
+		var r: Dictionary = _roads[kept[n]]
+		var info: Dictionary = r["info"]
+		var p: PackedVector3Array = r["points"]
+		var length := 0.0
+		var steepest := 0.0
+		for i in p.size() - 1:
+			var run := Vector2(p[i + 1].x - p[i].x, p[i + 1].z - p[i].z).length()
+			length += run
+			if run >= 3.0:
+				steepest = maxf(steepest, absf(p[i + 1].y - p[i].y) / run * 100.0)
+		var a: PackedFloat64Array = world.to_lat_lon(p[0])
+		var b: PackedFloat64Array = world.to_lat_lon(p[p.size() - 1])
+		var width := "%.1f m wide" % (float(r["half"]) * 2.0)
+		if absf(float(r["half"]) - float(info["half"])) > 0.01:
+			width = "%.1f m wide (the game had %.1f m)" % [float(r["half"]) * 2.0, float(info["half"]) * 2.0]
+		lines.append("#%d road %d %s (%s), layer %d%s%s%s, %s, %.0f m long, junctions %d -> %d, OSM way %d%s" % [n + 1, kept[n],
+			_named(info), info["highway"], info["layer"], ", tunnel" if info["tunnel"] else "", ", bridge" if info["bridge"] else "",
+			", one way" if info.get("oneway", false) else "", width, length, info["from"], info["to"], int(info.get("way", 0)),
+			", EDITED" if _edited(kept[n]) else ""])
+		lines.append("   start %.6f, %.6f road %.1f m; end %.6f, %.6f road %.1f m; steepest %.0f%%; %d points" % [a[0], a[1], p[0].y, b[0], b[1], p[p.size() - 1].y, steepest, p.size()])
+	for i in kept.size():
+		for j in range(i + 1, kept.size()):
+			var pi: PackedVector3Array = _resample(_roads[kept[i]]["points"], 2.0)
+			var pj: PackedVector3Array = _resample(_roads[kept[j]]["points"], 2.0)
+			var best := INF
+			var at_i := Vector3.ZERO
+			var at_j := Vector3.ZERO
+			for q in pi:
+				for s in pj:
+					var d := Vector2(q.x - s.x, q.z - s.z).length()
+					if d < best:
+						best = d
+						at_i = q
+						at_j = s
+			if best < INF:
+				var ll: PackedFloat64Array = world.to_lat_lon(at_i)
+				lines.append("#%d and #%d come closest at %.6f, %.6f: %.1f m apart sideways, #%d at %.1f m, #%d at %.1f m (%.1f m between their surfaces)" % [
+					i + 1, j + 1, ll[0], ll[1], best, i + 1, at_i.y, j + 1, at_j.y, absf(at_i.y - at_j.y)])
+	return "\n".join(lines)
 
 
 # What was changed, as text to paste into a chat (and saved beside the pictures): each edited road's new line, from its
@@ -853,17 +953,20 @@ func _copy() -> void:
 			var ll: PackedFloat64Array = world.to_lat_lon(q)
 			pts.append("%.6f, %.6f, %.1f" % [ll[0], ll[1], q.y])
 		lines.append("    " + "; ".join(pts))
-	if count == 0:
-		_status = "Nothing edited yet: drag a point first."
+	var picked := _selection_report()
+	if count == 0 and picked == "":
+		_status = "Nothing to copy yet: Shift+click roads to pick them, or drag a point."
 		return
-	var text := "Open-Planet road edits near %.6f, %.6f (%d roads). Drawn by hand in the game: a guideline of where the roads should go and how high, not exact lines. Each road's new line from its start: lat, lon, m above the sea.\n%s" % [here[0], here[1], count, "\n".join(lines)]
+	var text := picked
+	if count > 0:
+		text += ("\n" if picked != "" else "") + "Open-Planet road edits near %.6f, %.6f (%d roads). Drawn by hand in the game: a guideline of where the roads should go and how high, not exact lines. Each road's new line from its start: lat, lon, m above the sea.\n%s" % [here[0], here[1], count, "\n".join(lines)]
 	DisplayServer.clipboard_set(text)
 	var folder := OS.get_system_dir(OS.SYSTEM_DIR_PICTURES).path_join("Open-Planet")
 	DirAccess.make_dir_recursive_absolute(folder)
-	var path := folder.path_join("Road edits %s.txt" % Time.get_datetime_string_from_system().replace(":", "-").replace("T", " "))
+	var path := folder.path_join("Road %s %s.txt" % ["edits" if count > 0 else "picks", Time.get_datetime_string_from_system().replace(":", "-").replace("T", " ")])
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file:
 		file.store_string(text)
 	if made.is_valid():
 		made.call("edit", "", text)
-	_status = "Copied, and saved as %s. %s sends it to us on GitHub" % [path.get_file(), Controls.text("send")]
+	_status = "Copied (%d picked, %d edited), and saved as %s. %s sends it to us on GitHub" % [_selected.size(), count, path.get_file(), Controls.text("send")]

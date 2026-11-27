@@ -49,8 +49,12 @@ add_library(geodrive SHARED
     src/http_fetch.cpp
     src/landcover.cpp
     ${CORE_SOURCES}
-    ${CORE}/third_party/zstd/zstddeclib.c)
-target_include_directories(geodrive PRIVATE src ${CORE} ${CORE}/GeoTiles ${CORE}/third_party/zstd)
+    ${CORE}/third_party/zstd/zstddeclib.c
+    ${CORE}/third_party/clipper2/src/clipper.engine.cpp
+    ${CORE}/third_party/clipper2/src/clipper.offset.cpp
+    ${CORE}/third_party/clipper2/src/clipper.rectclip.cpp)
+target_include_directories(geodrive PRIVATE src ${CORE} ${CORE}/GeoTiles ${CORE}/third_party/zstd
+    ${CORE}/third_party/clipper2/include ${CORE}/third_party/cdt/include)
 target_link_libraries(geodrive PRIVATE godot::cpp)
 if(MSVC)
     target_compile_options(geodrive PRIVATE /utf-8 /EHsc)

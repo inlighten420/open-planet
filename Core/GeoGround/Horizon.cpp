@@ -31,6 +31,18 @@ namespace geoground
 		}
 		auto H = [&](int32_t X, int32_t Y) { return Heights[size_t(std::clamp(X, 0, Side - 1)) * size_t(Side) + size_t(std::clamp(Y, 0, Side - 1))]; };
 
+		// never above what is built (HorizonOptions::BuiltLowest): a square and a half round the point covers every square of
+		// the horizon that touches it, and the built ground's own coarse squares that reach into those
+		auto UnderBuilt = [&](const Vec2& Where, float Height)
+		{
+			float Lowest = 0.0f;
+			if (Options.BuiltLowest && Options.BuiltLowest(Box2(Where - Vec2(S * 1.5, S * 1.5), Where + Vec2(S * 1.5, S * 1.5)), Lowest))
+			{
+				return std::min(Height, Lowest - Options.BuiltClear);
+			}
+			return Height;
+		};
+
 		// one vertex per grid point (shared by its quads), its normal from its neighbours
 		std::vector<int32_t> Index(size_t(Side) * size_t(Side), -1);
 		auto Vertex = [&](int32_t X, int32_t Y)
@@ -69,7 +81,7 @@ namespace geoground
 			}
 			const float Sunk = std::clamp((High - Low) + 450.0f, 450.0f, Options.Sink);
 			const float Down = std::min(Sunk, std::max(Height - 30.0f, 0.0f));
-			Out.Positions.push_back(Vec3f(float(P.X), float(P.Y), Height - Down));
+			Out.Positions.push_back(Vec3f(float(P.X), float(P.Y), UnderBuilt(At(X, Y), Height - Down)));
 			Out.Normals.push_back(Normal);
 			Out.UVs.push_back(Vec2f());
 			Out.Colors.push_back(Colour);
@@ -147,7 +159,7 @@ namespace geoground
 						Colour = Lerp(Colour, RockColor, std::clamp((0.86f - Normal.Z) / 0.1f, 0.0f, 1.0f));
 						const Vec2 P = FineAt(I, J) - Options.Centre;
 						const float Down = std::min(Sunk, std::max(Height - 30.0f, 0.0f));
-						Out.Positions.push_back(Vec3f(float(P.X), float(P.Y), Height - Down));
+						Out.Positions.push_back(Vec3f(float(P.X), float(P.Y), UnderBuilt(FineAt(I, J), Height - Down)));
 						Out.Normals.push_back(Normal);
 						Out.UVs.push_back(Vec2f());
 						Out.Colors.push_back(Colour);
