@@ -22,7 +22,8 @@ const MOUSE_DEGREES := 0.15
 const FREE_SPEED := 40.0
 const FREE_FAST := 150.0
 const MAP_MIN := 30.0
-const MAP_MAX := 25000.0
+const MAP_MAX := 8000.0	# (about the width of the area that's built: further out is the world map's, main.gd hands over to it)
+const MAP_FOV := 60.0
 
 var cockpit_fov := COCKPIT_FOV	# (the settings set these)
 var zoom_fov := 0.0	# on foot looking through a scope or sight (hunt.gd): the view's narrow angle (0: none); always from the eyes
@@ -38,6 +39,7 @@ var body_eye := 0.0	# m: the driver's eyes higher (or lower) in the cockpit than
 var view := View.CHASE
 var free := false
 var map := false
+var held := false	# (the world map has the camera: it looks straight down through the map's round window, world_map.gd)
 var map_height := 400.0
 var seat := Vector2.ZERO	# cockpit seat offset (m): forward, up
 var wheel_look := Vector2.ZERO	# the steering wheel's look buttons, set every frame: right, up (-1 to 1)
@@ -106,6 +108,8 @@ func zoom_map(steps: int) -> void:
 
 
 func update(delta: float) -> void:
+	if held:
+		return
 	if free:
 		_update_free(delta)
 		return
@@ -222,7 +226,7 @@ func _update_map() -> void:
 	# straight down, north at the top
 	var at := aircraft.global_position if aircraft else (walker.global_position if walker else car.global_position)
 	global_transform = Transform3D(Basis.looking_at(Vector3.DOWN, Vector3.FORWARD), at + Vector3.UP * map_height)
-	fov = 60.0
+	fov = MAP_FOV
 	near = 1.0
 	far = map_height + 5000.0
 

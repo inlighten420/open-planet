@@ -5,6 +5,7 @@
 #include "RoadBake.h"
 #include "TileArchive.h"
 #include "GeoMesh/RoadMesh.h"
+#include "GeoMesh/RoadMeshStore.h"
 #include "GeoRoads/RoadApart.h"
 #include "GeoRoads/RoadMeet.h"
 #include "GeoRoads/RoadMerge.h"
@@ -358,6 +359,13 @@ namespace geoworld
 		NetworkOptions.Land = &LandWays;
 		NetworkOptions.bAlign = R.bAlignRoads;
 		NetworkOptions.ParallelFor = ParallelFor;
+		// (the laid streets kept beside the road solves, one file a box, its name's start its own so neither clears the other's)
+		if (R.ReadRoadSolve && R.WriteRoadSolve && !std::getenv("GEODRIVE_NOSTORE"))
+		{
+			const std::string LaidKey = "laid" + PieceImpl::RoadSolveKey(R, *P, 0.0f).substr(0, 8) + "-streets";
+			NetworkOptions.LaidStreets.Read = [&R, LaidKey](std::vector<uint8_t>& Out) { return R.ReadRoadSolve(LaidKey, Out); };
+			NetworkOptions.LaidStreets.Write = [&R, LaidKey](const std::vector<uint8_t>& Bytes) { R.WriteRoadSolve(LaidKey, Bytes); };
+		}
 		georoads::RoadGraph Graph;
 		georoads::BuildRoadGraph(RoadWays, Graph, NetworkOptions);
 		RoadWays = georoads::OsmData();
@@ -423,8 +431,27 @@ namespace geoworld
 			if (bWhole)
 			{
 				const std::vector<uint8_t> Bytes = geotile::EncodeRoads(Raw);
-				R.WriteRoadSolve(SolveKey, Bytes);
+					R.WriteRoadSolve(SolveKey, Bytes);
 				Log(Format("[Heights] road solve stored for next time (%d road pieces, %.0f KB)", static_cast<int32_t>(Raw.Roads.size()), Bytes.size() / 1024.0));
+				// (and the roads carry on from here as the store has them, whole centimetres, each junction at its first road's end
+				// as Terrain::ApplyRoadBake leaves it: this load and the next then build on the very same roads, so what is kept
+				// of the steps after (the road surfaces) fits the next load, not only the one after that)
+				for (georoads::RoadEdge& Edge : Graph.Edges)
+				{
+					for (float& Height : Edge.Heights)
+					{
+						Height = static_cast<float>(static_cast<int32_t>(std::lround(Height)));
+					}
+				}
+				for (size_t NodeIndex = 0; NodeIndex < Graph.Nodes.size(); ++NodeIndex)
+				{
+					georoads::RoadNode& Node = Graph.Nodes[NodeIndex];
+					if (!Node.Edges.empty())
+					{
+						const georoads::RoadEdge& Edge = Graph.Edges[Node.Edges[0]];
+						Node.Height = Edge.StartNode == static_cast<int32_t>(NodeIndex) ? Edge.Heights[0] : Edge.Heights.back();
+					}
+				}
 			}
 			else
 			{
@@ -474,8 +501,37 @@ namespace geoworld
 		MeshOptions.bSkin = R.bSkinRoads;
 		std::vector<geomesh::JunctionArea> JunctionAreas;	// (kept for the buildings, after the road meshes are filed away)
 		{
+			// (the surfaces and lines kept from an earlier load of these same roads by this same build, when there are any; else
+			// built, and kept for the next. GEODRIVE_NOSKINSTORE=1 builds them every time, to compare)
 			geomesh::RoadMeshes RoadMeshes;
-			geomesh::BuildRoads(*P->Roads, RoadMeshes, MeshOptions);
+			const bool bKeepMeshes = R.ReadRoadSolve && R.WriteRoadSolve && !R.CodeMark.empty() && !std::getenv("GEODRIVE_NOSTORE") && !std::getenv("GEODRIVE_NOSKINSTORE");
+			const std::string MeshKey = bKeepMeshes ? "skin" + PieceImpl::RoadSolveKey(R, *P, 0.0f).substr(0, 8) + "-surfaces" : std::string();
+			const uint64_t MeshMark = bKeepMeshes ? geomesh::RoadMeshMark(*P->Roads, MeshOptions, R.CodeMark) : 0;
+			bool bMeshesRead = false;
+			if (bKeepMeshes)
+			{
+				const double ReadStart = Elapsed();
+				std::vector<uint8_t> Bytes;
+				bMeshesRead = R.ReadRoadSolve(MeshKey, Bytes) && geomesh::UnpackRoadMeshes(Bytes, MeshMark, RoadMeshes, ParallelFor);
+				if (bMeshesRead)
+				{
+					Log(Format("[Roads] surfaces and lines read back from the store (%.0f MB, %.2f s): built on an earlier load of these same roads", Bytes.size() / 1048576.0, Elapsed() - ReadStart));
+				}
+			}
+			if (!bMeshesRead)
+			{
+				geomesh::BuildRoads(*P->Roads, RoadMeshes, MeshOptions);
+				if (bKeepMeshes)
+				{
+					const double WriteStart = Elapsed();
+					const std::vector<uint8_t> Bytes = geomesh::PackRoadMeshes(RoadMeshes, MeshMark, ParallelFor);
+					if (!Bytes.empty())
+					{
+						R.WriteRoadSolve(MeshKey, Bytes);
+					}
+					Log(Format("[Roads] surfaces and lines stored for next time (%.0f MB, %.2f s)", Bytes.size() / 1048576.0, Elapsed() - WriteStart));
+				}
+			}
 			// the ground stays under all the road as built: its junctions and the paving between roads are wider than its roads
 			Ground.SetRoadSurface({ &RoadMeshes.Roads[0], &RoadMeshes.Roads[1], &RoadMeshes.Roads[2] });
 			JunctionAreas = std::move(RoadMeshes.Junctions);

@@ -20,7 +20,7 @@ signal closed
 const KINDS := ["city", "town", "village", "suburb", "place"]
 const PANEL := Color(0.02, 0.025, 0.03, 0.97)
 const YOU := Color(0.1, 0.55, 0.95)
-const SEA := Color8(166, 198, 222)
+const SEA := Color8(112, 166, 204)	# (Tools/make_worldmap.py's SEA: the same)
 const HAVE := Color(0.15, 0.62, 0.3)
 const CHOSEN := Color(0.95, 0.45, 0.1)
 const TILE := 256
@@ -43,6 +43,15 @@ var pause_game := true	# (not online: the game goes on)
 var car_lat := 0.0
 var car_lon := 0.0
 var area_boxes := []	# the built pieces: each [south, west, north, east]
+var open_metres := 0.0	# set by main before opening on where you are (M): how many metres high the picture starts
+# the world itself, in a round window around you (set by main with the game's camera and world; without them the map is
+# only the map): the part of the world that is built shows as it is, seen from straight above at the map's own scale, and
+# everything outside the circle is the drawn map. One map: where you are, then out and out
+var live_camera: Camera3D = null
+var live_world: Node = null
+var live_radius := 3000.0	# m round you
+var _hole: ShaderMaterial
+var _hole_radius := 0.0	# (px; 0: no window)
 var booths := []	# the games' ticket booths (hunt.gd's booths(): name, lat, lon, state)
 
 var centre_lat := -29.0
@@ -107,6 +116,12 @@ func _ready() -> void:
 	_canvas.focus_mode = Control.FOCUS_ALL
 	_canvas.draw.connect(_draw_map)
 	_canvas.gui_input.connect(_map_input)
+	# (the round window: the map's own pictures and roads are see-through inside it, a soft edge; the labels stay over it)
+	var shader := Shader.new()
+	shader.code = "shader_type canvas_item;\nuniform vec2 hole_centre;\nuniform float hole_radius = 0.0;\nuniform vec2 view_size = vec2(1600.0, 900.0);\nvoid fragment() {\n\tfloat away = distance(SCREEN_UV * view_size, hole_centre);\n\tCOLOR.a *= hole_radius > 0.0 ? smoothstep(hole_radius - 14.0, hole_radius, away) : 1.0;\n}\n"
+	_hole = ShaderMaterial.new()
+	_hole.shader = shader
+	_canvas.material = _hole
 	_canvas.resized.connect(_on_resized)
 	root.add_child(_canvas)
 	_overlay = Control.new()
@@ -184,7 +199,9 @@ static func forget_regions() -> void:
 func open() -> void:
 	visible = true
 	get_tree().paused = pause_game
-	get_viewport().disable_3d = true	# (the world behind isn't seen: not drawn)
+	get_viewport().disable_3d = true	# (the world behind isn't seen: not drawn, but through the round window: _update_live)
+	if _live():
+		live_camera.set("held", true)
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	_user_moved = false
 	_hover = -1
@@ -192,10 +209,12 @@ func open() -> void:
 	_pick = {}
 	_show_choice()
 	if has_car:
-		# over the car, at a regional scale
+		# over where you are: at the close map's own scale when it handed over (one map, zoomed out of), else a regional one
 		centre_lat = car_lat
 		centre_lon = car_lon
-		pixels_per_degree = 700.0 * _squeeze()
+		var high := float(get_viewport().get_visible_rect().size.y)
+		pixels_per_degree = high / open_metres * 111320.0 * _squeeze() if open_metres > 0.0 else 700.0 * _squeeze()
+		open_metres = 0.0
 	else:
 		centre_lat = 10.0
 		centre_lon = 15.0
@@ -244,6 +263,10 @@ func close() -> void:
 	visible = false
 	get_tree().paused = false
 	get_viewport().disable_3d = false
+	if live_camera:
+		live_camera.projection = Camera3D.PROJECTION_PERSPECTIVE
+		live_camera.set("held", false)
+	_hole_radius = 0.0
 	closed.emit()
 
 
@@ -307,6 +330,7 @@ func _make_road_meshes() -> void:
 			var node := MeshInstance2D.new()
 			node.mesh = mesh
 			node.modulate = ROAD_COLOURS[road_class]
+			node.use_parent_material = true	# (not drawn over the round window: the world there has its real roads)
 			_canvas.add_child(node)
 			_canvas.move_child(node, _overlay.get_index())	# (under the labels)
 			_roads.append([node, road_class, offset])
@@ -372,9 +396,44 @@ func _fit_all() -> void:
 	_changed()
 
 
+# Is there a world to show round you?
+func _live() -> bool:
+	return has_car and live_camera != null and live_world != null
+
+
+# The round window, kept on where you are at the map's scale: its place and size for the map's pictures to leave clear,
+# and the game's camera straight above the middle of the map, flat (no perspective: a metre is as many pixels everywhere,
+# as on the map), so what shows in the window lies exactly where the map says it is
+func _update_live() -> void:
+	var view := get_viewport().get_visible_rect().size
+	var metres_a_pixel := 111320.0 * _squeeze() / pixels_per_degree
+	var radius := live_radius / metres_a_pixel if _live() else 0.0
+	_hole_radius = radius if radius >= 90.0 else 0.0	# (a window too small to see anything in is no window)
+	_hole.set_shader_parameter("hole_radius", _hole_radius)
+	_hole.set_shader_parameter("view_size", view)
+	if _hole_radius > 0.0:
+		_hole.set_shader_parameter("hole_centre", _canvas.global_position + _to_screen(car_lat, car_lon))
+	if visible:
+		get_viewport().disable_3d = _hole_radius <= 0.0
+	if _hole_radius <= 0.0 or not visible:
+		return
+	var middle: Vector3 = live_world.from_lat_lon(centre_lat, centre_lon)
+	var you: Vector3 = live_world.from_lat_lon(car_lat, car_lon)
+	# (the map's middle is the middle of its own part of the screen, the camera's the middle of all of it)
+	var shift := (view * 0.5 - (_canvas.global_position + _canvas.size * 0.5)) * metres_a_pixel
+	var high := view.y * metres_a_pixel
+	live_camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	live_camera.size = high
+	live_camera.near = 1.0
+	live_camera.far = maxf(high, 400.0) + 6000.0
+	live_camera.global_transform = Transform3D(Basis.looking_at(Vector3.DOWN, Vector3.FORWARD),
+		Vector3(middle.x + shift.x, you.y + maxf(high, 400.0), middle.z + shift.y))
+
+
 func _changed() -> void:
 	_list_due = true
 	_redraw_in = REDRAW_AFTER
+	_update_live()
 	_place_roads()
 	_overlay.queue_redraw()
 	_canvas.queue_redraw()
@@ -385,6 +444,7 @@ func _on_resized() -> void:
 	if visible and index and index.is_loaded() and not _user_moved and not has_car and not index.is_empty():
 		_fit_all()
 	_overlay.size = _canvas.size
+	_update_live()
 	_place_roads()
 	_overlay.queue_redraw()
 	_canvas.queue_redraw()
@@ -772,10 +832,7 @@ func _draw_map_parts() -> void:
 	var size := _canvas.size
 	_canvas.draw_rect(Rect2(Vector2.ZERO, size), SEA)
 	_draw_tiles()
-	# (past the pictures' finest (91 px a degree, stretched), faded into plain land: your own roads drawn over it carry it)
-	var fade := clampf((_local_scale() - 180.0) / 700.0, 0.0, 0.8)
-	if fade > 0.0:
-		_canvas.draw_rect(Rect2(Vector2.ZERO, size), Color(Color8(238, 235, 226), fade))
+	# (past the pictures' finest (91 px a degree) they are stretched: the land's colours go soft, and stay its colours)
 	# your places outlined, the one under the mouse and the one chosen
 	for i in _extracts.size():
 		if _have.has(stem_of(_extracts[i]["id"])):
@@ -784,7 +841,7 @@ func _draw_map_parts() -> void:
 		_draw_extract(_hover, Color(0.1, 0.1, 0.15, 0.7), 1.5)
 	if _chosen >= 0:
 		_draw_extract(_chosen, CHOSEN, 3.0)
-	for box in area_boxes:
+	for box in (area_boxes if not _live() else []):	# (the built pieces as boxes only when the world isn't shown itself)
 		var a := _to_screen(box[2], box[1])
 		var b := _to_screen(box[0], box[3])
 		_canvas.draw_rect(Rect2(a, b - a), Color(0.1, 0.45, 0.9, 0.9), false, 1.5)
@@ -827,6 +884,10 @@ func _draw_overlay_parts() -> void:
 		_overlay.draw_string(_bold, at + Vector2(18.0, -12.0), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, colour)
 	if has_car:
 		var car := _to_screen(car_lat, car_lon)
+		if _hole_radius > 0.0:
+			# the round window's rim
+			_overlay.draw_arc(car, _hole_radius, 0.0, TAU, 128, Color(0.05, 0.08, 0.1, 0.55), 5.0, true)
+			_overlay.draw_arc(car, _hole_radius, 0.0, TAU, 128, Color(1, 1, 1, 0.9), 2.0, true)
 		_overlay.draw_circle(car, 7.0, Color.WHITE)
 		_overlay.draw_circle(car, 5.0, YOU)
 		_overlay.draw_string(_bold, car + Vector2(10, -10), "You", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(0.05, 0.25, 0.5))
@@ -864,7 +925,8 @@ func _map_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton and event.pressed and event.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
 		# zoom about the mouse: the place under it stays put
 		var before := _to_lat_lon(event.position)
-		pixels_per_degree = clampf(pixels_per_degree * (1.3 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1.0 / 1.3), 1.5, 60000.0)
+		# (with the world in its window the map goes on in to a street's width; without, as far as its own roads are worth)
+		pixels_per_degree = clampf(pixels_per_degree * (1.3 if event.button_index == MOUSE_BUTTON_WHEEL_UP else 1.0 / 1.3), 1.5, 2.0e6 if _live() else 60000.0)
 		var after := _to_lat_lon(event.position)
 		_move_north(mercator(before.x) - mercator(after.x))
 		centre_lon += before.y - after.y

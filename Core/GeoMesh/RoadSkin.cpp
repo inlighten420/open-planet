@@ -8,6 +8,7 @@
 #include "CDT.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -48,7 +49,7 @@ namespace geomesh
 		constexpr double StackStep = 200.0;
 
 		/** The mesh: its outline cut every EdgeStep, a grid every GridStep inside, kept GridMargin off the outline (cm) */
-		constexpr double EdgeStep = 100.0;
+		constexpr double EdgeStep = 200.0;
 		constexpr double GridStep = 200.0;
 		constexpr double GridMargin = 50.0;
 
@@ -68,12 +69,30 @@ namespace geomesh
 		 *  are held to the road across its whole width for SeamHold (cm) */
 		constexpr double StubMargin = 100.0, StubLeast = 300.0, StubMost = 1500.0;
 		constexpr double SeamHold = 200.0;
+		/** From this far before a cut (cm) a road is held level across its whole width more and more firmly, up to as firmly at
+		 *  the cut as along its middle. Free at its edges until SeamHold from the cut, a narrow road leaning 7 cm over to suit
+		 *  its junction was brought level in a metre and a half: a 3 cm jolt under each wheel, where its ribbon starts */
+		constexpr double SeamLead = 600.0;
 		constexpr double SeamPin = 300.0;	// how many times firmer than a road's own hold a cut is held, at the cut itself
 		constexpr double StubOverlap = 25.0;
 		/** Just above the height field, as the road meshes (RoadMesh.cpp RoadOffset); skirts hang this far, a bridge's less */
 		constexpr float RoadOffset = 3.0f;
 		constexpr float SkirtDepth = 150.0f;
 		constexpr float DeckSkirt = 30.0f;
+
+		/** A plain stretch of road (nothing else near it: no junction, no road alongside, no plate, no taper) is not meshed and
+		 *  solved with the rest: it is a ribbon, its two edges at the road's own height, straight from the plan. The sheet round each
+		 *  junction ends RibbonMargin past everything that shapes it; a stretch shorter than RibbonLeast stays in the sheet; a
+		 *  ribbon's cross-sections are left out where the road is straight and evenly sloped within RibbonPlan / RibbonRise, at
+		 *  most RibbonStep apart; a corner in the road's line sharper than RibbonTurn (its cosine) stays in the sheet (cm) */
+		constexpr double RibbonMargin = 100.0, RibbonLeast = 1500.0, RibbonSample = 200.0;
+		constexpr double RibbonPlan = 1.0, RibbonRise = 0.2, RibbonStep = 2000.0;
+		/** A ribbon's heights along it are the road's own, its changes of slope eased over twice RibbonEase (cm), as the sheet's
+		 *  solve eases them (the plan has a height every 10 m, straight between: a 7% change of slope at one of them is a 3 cm
+		 *  jolt under a wheel), sampled every RibbonFine; not at all at its ends, where it meets the sheet */
+		constexpr double RibbonEase = 150.0, RibbonFine = 50.0;
+		constexpr double RibbonTurn = 0.94;
+		constexpr double RibbonOwnArm = 3000.0;
 
 		/** Segments for finding the roads near a point (cm) */
 		constexpr double Cell = 2000.0;
@@ -153,43 +172,123 @@ namespace geomesh
 			return Out;
 		}
 
-		/** A road's whole footprint: its line swept to its width, and wider where it tapers out to a wider road it carries on
-		 *  into (RoadEdge::HalfWidthAt: the drive check and the road meshes use the tapered width; a band of the plain width left
-		 *  the check's edge line off the tarmac, on the skirt below it) */
+		/** A road's whole footprint: its line swept to its width. Where it tapers (RoadEdge::HalfWidthAt: to a wider or a
+		 *  narrower road it carries on into) it is swept in short pieces, each as wide as the road is there, so the tarmac
+		 *  narrows with the road as well as widening with it. (Only the widening used to be cut: a road easing down to a
+		 *  narrower one kept its full width to its last metre and stepped in there, its edge line left well inside the tarmac.) */
 		Clipper2Lib::Paths64 EdgeBand(const RoadEdge& Edge)
 		{
-			Clipper2Lib::Paths64 Out = Band(Edge.Points, Edge.HalfWidth);
 			if (Edge.StartTaper.Length <= 0.0f && Edge.EndTaper.Length <= 0.0f)
 			{
-				return Out;
+				return Band(Edge.Points, Edge.HalfWidth);
 			}
-			double Length = 0.0;
+			std::vector<double> Along(Edge.Points.size(), 0.0);
 			for (size_t k = 1; k < Edge.Points.size(); ++k)
 			{
-				Length += georoads::Distance(Edge.Points[k - 1], Edge.Points[k]);
+				Along[k] = Along[k - 1] + georoads::Distance(Edge.Points[k - 1], Edge.Points[k]);
 			}
-			// (where it is wider than its plain width: short pieces every TaperStep, each swept to the wider of its ends)
-			constexpr double TaperStep = 100.0;
-			double Walked = 0.0;
-			for (size_t k = 0; k + 1 < Edge.Points.size(); ++k)
+			const double Length = Along.back();
+			// the road's line from From to To along it
+			auto Stretch = [&](double From, double To)
 			{
-				const Vec2 A = Edge.Points[k], B = Edge.Points[k + 1];
-				const double L = georoads::Distance(A, B);
-				const int32_t Steps = std::max(1, int32_t(std::ceil(L / TaperStep)));
-				for (int32_t j = 0; j < Steps; ++j)
+				std::vector<Vec2> Line;
+				auto At = [&](double S)
 				{
-					const double S0 = Walked + L * j / Steps, S1 = Walked + L * (j + 1) / Steps;
-					const double Half = std::max(Edge.HalfWidthAt(S0, Length), Edge.HalfWidthAt(S1, Length));
-					if (Half > Edge.HalfWidth + 1.0)
+					size_t k = 1;
+					while (k + 1 < Along.size() && Along[k] < S)
 					{
-						const Vec2 P0 = A + (B - A) * (double(j) / Steps), P1 = A + (B - A) * (double(j + 1) / Steps);
-						const Clipper2Lib::Paths64 Piece = Band({ P0, P1 }, Half);
-						Out.insert(Out.end(), Piece.begin(), Piece.end());
+						++k;
+					}
+					const double Span = Along[k] - Along[k - 1];
+					const double W = Span > 1.0e-9 ? std::clamp((S - Along[k - 1]) / Span, 0.0, 1.0) : 0.0;
+					return Edge.Points[k - 1] + (Edge.Points[k] - Edge.Points[k - 1]) * W;
+				};
+				Line.push_back(At(From));
+				for (size_t k = 1; k + 1 < Along.size(); ++k)
+				{
+					if (Along[k] > From + 1.0 && Along[k] < To - 1.0)
+					{
+						Line.push_back(Edge.Points[k]);
 					}
 				}
-				Walked += L;
+				Line.push_back(At(To));
+				return Line;
+			};
+			const double First = std::clamp(double(Edge.StartTaper.Length), 0.0, Length);
+			const double Last = std::clamp(Length - double(Edge.EndTaper.Length), First, Length);
+			Clipper2Lib::Paths64 Out;
+			if (Last - First > 1.0)
+			{
+				Out = Band(Stretch(First, Last), Edge.HalfWidth);	// (between its tapers: its plain width)
+			}
+			// each taper as one shape: the road's two edges walked every metre, as far out as the road is wide there (one outline, a
+			// smooth edge; cut into a hundred little bands of stepped widths it took the surface's outline twice as long)
+			auto PointAt = [&](double S)
+			{
+				size_t k = 1;
+				while (k + 1 < Along.size() && Along[k] < S)
+				{
+					++k;
+				}
+				const double Span = Along[k] - Along[k - 1];
+				const double W = Span > 1.0e-9 ? std::clamp((S - Along[k - 1]) / Span, 0.0, 1.0) : 0.0;
+				return Edge.Points[k - 1] + (Edge.Points[k] - Edge.Points[k - 1]) * W;
+			};
+			constexpr double Lap = 20.0;	// (cm onto the plain band, so the two are one surface)
+			for (const auto& [From, To] : { std::pair<double, double>(0.0, std::min(First + Lap, Length)), std::pair<double, double>(std::max(Last - Lap, 0.0), Length) })
+			{
+				if (To - From <= Lap + 1.0)
+				{
+					continue;
+				}
+				const int32_t Steps = std::max(1, int32_t(std::ceil((To - From) / 100.0)));
+				std::vector<Vec2> Left, Right;
+				for (int32_t j = 0; j <= Steps; ++j)
+				{
+					const double S = From + (To - From) * j / Steps;
+					const Vec2 Way = (PointAt(std::min(S + 50.0, Length)) - PointAt(std::max(S - 50.0, 0.0))).Normal();
+					const Vec2 Side(-Way.Y, Way.X);
+					// (as wide as the road is anywhere within half a step, and 4 cm over: straight from one walked point to the next
+					// cuts inside a bend's outer edge by a centimetre or two, and the road's edge line must stay on the tarmac)
+					const double Half = std::max({ double(Edge.HalfWidthAt(std::max(S - 50.0, 0.0), Length)), double(Edge.HalfWidthAt(S, Length)),
+						double(Edge.HalfWidthAt(std::min(S + 50.0, Length), Length)), 50.0 }) + 4.0;
+					const Vec2 P = PointAt(S);
+					Left.push_back(P + Side * Half);
+					Right.push_back(P - Side * Half);
+				}
+				Left.insert(Left.end(), Right.rbegin(), Right.rend());
+				Out.push_back(ToPath(Left));
 			}
 			return Clipper2Lib::Union(Out, Clipper2Lib::FillRule::NonZero);
+		}
+
+		/** What is left of a taper past a cut Cut cm along it: the road still as wide there as the whole taper made it, easing
+		 *  over what is left of its length */
+		RoadEdge::Taper TaperBeyond(const RoadEdge::Taper& Whole, double Cut)
+		{
+			RoadEdge::Taper Left;
+			if (Whole.Length <= 0.0f || Cut >= Whole.Length)
+			{
+				return Left;
+			}
+			const float X = static_cast<float>(std::max(Cut, 0.0) / Whole.Length);
+			const float Keep = 1.0f - X * X * (3.0f - 2.0f * X);	// (as RoadEdge eases it)
+			Left.HalfWidth = Whole.HalfWidth * Keep;
+			Left.ShoulderLeft = Whole.ShoulderLeft * Keep;
+			Left.ShoulderRight = Whole.ShoulderRight * Keep;
+			Left.Length = Whole.Length - static_cast<float>(std::max(Cut, 0.0));
+			return Left;
+		}
+
+		/** A road cut in two Cut cm along its Length: each piece keeps its share of the road's tapers, so the width runs on
+		 *  across the cut. (The piece past the cut used to lose the taper: fine while a taper was shorter than the piece at the
+		 *  junction, a step in the tarmac once tapers were as long as a real lane drop.) */
+		void CarryTapers(const RoadEdge::Taper& WholeStart, const RoadEdge::Taper& WholeEnd, RoadEdge& First, RoadEdge& Second, double Cut, double Length)
+		{
+			First.StartTaper = WholeStart;
+			Second.StartTaper = TaperBeyond(WholeStart, Cut);
+			Second.EndTaper = WholeEnd;
+			First.EndTaper = TaperBeyond(WholeEnd, Length - Cut);
 		}
 
 		Clipper2Lib::Paths64 Grow(const Clipper2Lib::Paths64& Shape, double By)
@@ -419,6 +518,8 @@ namespace geomesh
 						const std::vector<double>& S = Along.find(N.Edge)->second;
 						const double At = S[size_t(N.Index)] + (S[size_t(N.Index) + 1] - S[size_t(N.Index)]) * N.T;
 						const double Near = std::max((*Seams)[size_t(Edge.StartNode)] ? 1.0 - At / SeamHold : 0.0, (*Seams)[size_t(Edge.EndNode)] ? 1.0 - (S.back() - At) / SeamHold : 0.0);
+						const double Lead = std::max((*Seams)[size_t(Edge.StartNode)] ? 1.0 - At / SeamLead : 0.0, (*Seams)[size_t(Edge.EndNode)] ? 1.0 - (S.back() - At) / SeamLead : 0.0);
+						Held = std::max(Held, Gate * Lead * Lead);
 						if (Near > 0.0)
 						{
 							// (pinned, not merely held: "held" is weighed against smoothness, and with a lower road a few metres
@@ -630,7 +731,13 @@ namespace geomesh
 				for (const auto& [E, bStart] : Meeting)
 				{
 					const RoadEdge& Edge = Graph.Edges[size_t(E)];
-					for (Clipper2Lib::Path64& P : Band(FromEnd(Edge, bStart, Widest + 3.0 * Radius), Edge.HalfWidth))
+					// (each road's end as wide as it is there, its taper with it: at its plain width, a road easing down to a narrower
+					// one it carries on into was paved its full width again round the join, a blob wider than the road either side)
+					RoadEdge End;
+					End.Points = FromEnd(Edge, bStart, Widest + 3.0 * Radius);
+					End.HalfWidth = Edge.HalfWidth;
+					End.StartTaper = bStart ? Edge.StartTaper : Edge.EndTaper;
+					for (Clipper2Lib::Path64& P : EdgeBand(End))
 					{
 						Local.push_back(std::move(P));
 					}
@@ -1121,6 +1228,7 @@ namespace geomesh
 				}
 				// cut: the stub a road of its own (of the junction's kind), from the junction to a new point on the road
 				RoadEdge Rest = Cut.Edges[size_t(A.Edge)];
+				const RoadEdge::Taper WholeStart = Rest.StartTaper, WholeEnd = Rest.EndTaper;
 				const int32_t N = int32_t(Rest.Points.size());
 				std::vector<double> S(size_t(N), 0.0);
 				for (int32_t k = 1; k < N; ++k)
@@ -1199,6 +1307,14 @@ namespace geomesh
 					Rest.PlateAtEnd = -1;
 					Rest.EndTaper = RoadEdge::Taper();
 				}
+				if (A.bStart)
+				{
+					CarryTapers(WholeStart, WholeEnd, Piece, Rest, At, S.back());
+				}
+				else
+				{
+					CarryTapers(WholeStart, WholeEnd, Rest, Piece, At, S.back());
+				}
 				SetKind(Piece, Kind);
 				georoads::RoadNode Point;
 				Point.Position = Where;
@@ -1214,6 +1330,335 @@ namespace geomesh
 				Cut.Nodes.push_back(std::move(Point));
 				WholeOf.push_back(WholeOf[size_t(A.Edge)]);
 				Seams.push_back(1);
+			}
+		}
+		// --- plain stretches: most of a road's length has nothing near it, and there the sheet is the road's own design from edge
+		// to edge. Each such stretch is cut out as a road of its own and made as a ribbon (below, in MakeLevel); what is left is a
+		// small sheet round each junction and wherever roads run close, meshed and solved as before, each on its own, side by
+		// side. One sheet for a whole city was one piece of work for one processor, ten million triangles of it (Cape Town,
+		// 12 km: 86 s a load). GEODRIVE_RIBBONS=0: the one sheet, to measure against ---
+		std::vector<uint8_t> Plain(Cut.Edges.size(), 0);
+		int32_t NumRibbons = 0;
+		double RibbonLength = 0.0, RoadLength = 0.0;
+		if (const char* Ribbons = std::getenv("GEODRIVE_RIBBONS"); !Ribbons || std::atoi(Ribbons) != 0)
+		{
+			const int32_t Before = int32_t(Cut.Edges.size());
+			auto KindIndex = [&](int32_t E) { return KindOf(Cut.Edges[size_t(E)]); };
+			auto Whole2 = [&](int32_t E) { return Fits(Cut.Edges[size_t(E)]); };
+			Field Near[3];
+			for (int32_t K = 0; K < 3; ++K)
+			{
+				std::vector<int32_t> OfKind;
+				for (int32_t E = 0; E < Before; ++E)
+				{
+					if (KindIndex(E) == K && Cut.Edges[size_t(E)].Points.size() >= 2 && Cut.Edges[size_t(E)].Heights.size() == Cut.Edges[size_t(E)].Points.size())
+					{
+						OfKind.push_back(E);
+					}
+				}
+				Near[K].Build(Cut, OfKind);
+			}
+			// how far from a junction its sheet reaches along a road: past the corners rounded there, the road's taper and the
+			// junction's plate; a loose end has no sheet
+			auto Reaches = [&](int32_t E, bool bStart)
+			{
+				const RoadEdge& Edge = Cut.Edges[size_t(E)];
+				const int32_t Node = bStart ? Edge.StartNode : Edge.EndNode;
+				double Radius = 0.0, Widest = 0.0;
+				int32_t Roads = 0;
+				for (const int32_t O : Cut.Nodes[size_t(Node)].Edges)
+				{
+					Radius = std::max(Radius, KerbRadiusOf(Cut.Edges[size_t(O)].Highway));
+					Widest = std::max(Widest, double(Cut.Edges[size_t(O)].HalfWidth));
+					++Roads;
+				}
+				const double Taper = bStart ? Edge.StartTaper.Length : Edge.EndTaper.Length;
+				const double Plate = (bStart ? Edge.PlateAtStart : Edge.PlateAtEnd) >= 0 ? double(bStart ? Edge.MouthAtStart : Edge.MouthAtEnd) + PlateFade : 0.0;
+				if (Roads < 2 && Taper <= 0.0 && Plate <= 0.0 && !Seams[size_t(Node)])
+				{
+					return 0.0;
+				}
+				return std::max({ Widest + Radius, Taper, Plate, StubLeast }) + SeamHold + RibbonMargin;
+			};
+			std::vector<std::vector<std::pair<double, double>>> Runs(static_cast<size_t>(Before));	// (each road's plain stretches, from and to along it)
+			auto FindRuns = [&](int32_t E)
+			{
+				const RoadEdge& Edge = Cut.Edges[size_t(E)];
+				if (!Whole2(E))
+				{
+					return;
+				}
+				const Field& Roads = Near[KindIndex(E)];
+				const int32_t N = int32_t(Edge.Points.size());
+				std::vector<double> S(size_t(N), 0.0);
+				for (int32_t k = 1; k < N; ++k)
+				{
+					S[size_t(k)] = S[size_t(k) - 1] + georoads::Distance(Edge.Points[size_t(k) - 1], Edge.Points[size_t(k)]);
+				}
+				const double Long = S.back(), From = Reaches(E, true), To = Long - Reaches(E, false);
+				if (To - From < RibbonLeast)
+				{
+					return;
+				}
+				// (a corner in its line: its outside is drawn round in the sheet, a ribbon would draw it to a point)
+				std::vector<double> Corners;
+				for (int32_t k = 1; k + 1 < N; ++k)
+				{
+					const Vec2 A = (Edge.Points[size_t(k)] - Edge.Points[size_t(k) - 1]).Normal(), B = (Edge.Points[size_t(k) + 1] - Edge.Points[size_t(k)]).Normal();
+					if (georoads::Dot(A, B) < RibbonTurn)
+					{
+						Corners.push_back(S[size_t(k)]);
+					}
+				}
+				const double Half = Edge.HalfWidth;
+				std::vector<Field::Near> Scratch;
+				int32_t k = 0;
+				double RunFrom = -1.0, Last = 0.0;
+				// (a cut is made where the road's slope is even for RibbonEase twice over either side: there the ribbon's eased
+				// heights are the road's own, and it meets the sheet at the same height and the same slope. Cut next to a change
+				// of slope, the ribbon's side of it was eased and the sheet's held to the plan: a 3 cm jolt at the join)
+				auto Even = [&](double Where, double Step)
+				{
+					for (int32_t Try = 0; Try < N; ++Try)
+					{
+						bool bMoved = false;
+						for (int32_t v = 1; v + 1 < N && !bMoved; ++v)
+						{
+							if (std::fabs(S[size_t(v)] - Where) >= 2.0 * RibbonEase)
+							{
+								continue;
+							}
+							const double Before = (Edge.Heights[size_t(v)] - Edge.Heights[size_t(v) - 1]) / std::max(1.0, S[size_t(v)] - S[size_t(v) - 1]);
+							const double After = (Edge.Heights[size_t(v) + 1] - Edge.Heights[size_t(v)]) / std::max(1.0, S[size_t(v) + 1] - S[size_t(v)]);
+							if (std::fabs(After - Before) > 0.002)
+							{
+								Where = S[size_t(v)] + Step * (2.0 * RibbonEase + 1.0);
+								bMoved = true;
+							}
+						}
+						if (!bMoved)
+						{
+							break;
+						}
+					}
+					return Where;
+				};
+				auto CloseRun = [&](double End)
+				{
+					if (RunFrom >= 0.0)
+					{
+						const double Begin = RunFrom > 1.0 ? Even(RunFrom, 1.0) : RunFrom;
+						End = End < Long - 1.0 ? Even(End, -1.0) : End;
+						if (End - Begin >= RibbonLeast)
+						{
+							Runs[size_t(E)].push_back({ Begin, End });
+						}
+					}
+					RunFrom = -1.0;
+				};
+				const int32_t Samples = std::max(1, int32_t(std::ceil((To - From) / RibbonSample)));
+				for (int32_t i = 0; i <= Samples; ++i)
+				{
+					const double At = From + (To - From) * i / Samples;
+					while (k + 2 < N && S[size_t(k) + 1] < At)
+					{
+						++k;
+					}
+					const Vec2 A = Edge.Points[size_t(k)], B = Edge.Points[size_t(k) + 1];
+					const Vec2 Along = (B - A).Normal(), Side(-Along.Y, Along.X);
+					const Vec2 Q = A + (B - A) * std::clamp((At - S[size_t(k)]) / std::max(1e-6, S[size_t(k) + 1] - S[size_t(k)]), 0.0, 1.0);
+					bool bClear = true;
+					for (const double C : Corners)
+					{
+						bClear &= std::fabs(C - At) > Half + SeamHold;
+					}
+					for (const Vec2& P : { Q + Side * Half, Q - Side * Half, Q })
+					{
+						if (!bClear)
+						{
+							break;
+						}
+						Roads.Nearby(P, Scratch);
+						for (const Field::Near& Other : Scratch)
+						{
+							bClear &= Other.Edge == E || Other.Distance > Cut.Edges[size_t(Other.Edge)].HalfWidth + Reach + RibbonMargin;
+						}
+						Field::Near Arm;
+						bClear &= !Roads.OtherArm(E, P, At, RibbonOwnArm, Arm) || Arm.Distance > Half + Reach + RibbonMargin;
+					}
+					if (bClear)
+					{
+						RunFrom = RunFrom < 0.0 ? At : RunFrom;
+						Last = At;
+					}
+					else
+					{
+						// (the sheet takes the road back a little before whatever is near)
+						CloseRun(Last - SeamHold);
+					}
+				}
+				CloseRun(Last);
+			};
+			if (Options.ParallelFor)
+			{
+				Options.ParallelFor(Before, FindRuns);
+			}
+			else
+			{
+				for (int32_t E = 0; E < Before; ++E)
+				{
+					FindRuns(E);
+				}
+			}
+			// the road from At along it to its end becomes a road of its own; the road keeps its start. Cut inside a piece of its
+			// line, never at a point of it, so both ends are square to the same line and meet edge to edge
+			auto Split = [&](int32_t E, double At)
+			{
+				RoadEdge First = Cut.Edges[size_t(E)];
+				const int32_t N = int32_t(First.Points.size());
+				std::vector<double> S(size_t(N), 0.0);
+				for (int32_t k = 1; k < N; ++k)
+				{
+					S[size_t(k)] = S[size_t(k) - 1] + georoads::Distance(First.Points[size_t(k) - 1], First.Points[size_t(k)]);
+				}
+				int32_t k = 0;
+				while (k + 2 < N && S[size_t(k) + 1] < At)
+				{
+					++k;
+				}
+				const double T = std::clamp((At - S[size_t(k)]) / std::max(1e-6, S[size_t(k) + 1] - S[size_t(k)]), 0.05, 0.95);
+				const Vec2 Where = First.Points[size_t(k)] + (First.Points[size_t(k) + 1] - First.Points[size_t(k)]) * T;
+				const float Height = First.Heights[size_t(k)] + (First.Heights[size_t(k) + 1] - First.Heights[size_t(k)]) * float(T);
+				RoadEdge Rest = First;
+				Rest.Points.assign(First.Points.begin() + k + 1, First.Points.end());
+				Rest.Heights.assign(First.Heights.begin() + k + 1, First.Heights.end());
+				Rest.Points.insert(Rest.Points.begin(), Where);
+				Rest.Heights.insert(Rest.Heights.begin(), Height);
+				First.Points.resize(size_t(k) + 1);
+				First.Heights.resize(size_t(k) + 1);
+				First.Points.push_back(Where);
+				First.Heights.push_back(Height);
+				const int32_t NewNode = int32_t(Cut.Nodes.size()), NewEdge = int32_t(Cut.Edges.size());
+				for (int32_t& O : Cut.Nodes[size_t(First.EndNode)].Edges)
+				{
+					O = O == E ? NewEdge : O;
+				}
+				First.EndNode = NewNode;
+				First.PlateAtEnd = -1;
+				Rest.StartNode = NewNode;
+				Rest.PlateAtStart = -1;
+				{
+					double FirstLength = 0.0, RestLength = 0.0;
+					for (size_t k = 1; k < First.Points.size(); ++k)
+					{
+						FirstLength += georoads::Distance(First.Points[k - 1], First.Points[k]);
+					}
+					for (size_t k = 1; k < Rest.Points.size(); ++k)
+					{
+						RestLength += georoads::Distance(Rest.Points[k - 1], Rest.Points[k]);
+					}
+					const RoadEdge::Taper WholeStart = Cut.Edges[size_t(E)].StartTaper, WholeEnd = Cut.Edges[size_t(E)].EndTaper;
+					CarryTapers(WholeStart, WholeEnd, First, Rest, FirstLength, FirstLength + RestLength);
+				}
+				georoads::RoadNode Point;
+				Point.Position = Where;
+				Point.Height = Height;
+				Point.Layer = Cut.Nodes[size_t(First.StartNode)].Layer;
+				Point.Edges = { E, NewEdge };
+				Cut.Edges[size_t(E)] = std::move(First);
+				Cut.Edges.push_back(std::move(Rest));
+				Cut.Nodes.push_back(std::move(Point));
+				WholeOf.push_back(WholeOf[size_t(E)]);
+				Seams.push_back(1);
+				Plain.push_back(0);
+				return NewEdge;
+			};
+			if (const char* Watch = std::getenv("GEODRIVE_RIBBONWATCH"); Watch && Options.Log)
+			{
+				for (const char* At = Watch; *At; )
+				{
+					const int32_t E = std::atoi(At);
+					while (*At && *At != ',') { ++At; }
+					if (*At == ',') { ++At; }
+					if (E < 0 || E >= Before) { continue; }
+					const RoadEdge& Edge = Cut.Edges[size_t(E)];
+					std::string Text;
+					for (const auto& Run : Runs[size_t(E)]) { Text += georoads::Format(" [%.1f to %.1f m]", Run.first / 100.0, Run.second / 100.0); }
+					for (const bool bStart : { true, false })
+					{
+						const int32_t Node = bStart ? Edge.StartNode : Edge.EndNode;
+						Text += georoads::Format("; %s node %d at %.0f,%.0f sheet reach %.1f m, roads:", bStart ? "start" : "end", Node, Cut.Nodes[size_t(Node)].Position.X, Cut.Nodes[size_t(Node)].Position.Y, Reaches(E, bStart) / 100.0);
+						for (const int32_t O : Cut.Nodes[size_t(Node)].Edges) { Text += georoads::Format(" %d(%s half %.1f kind %d)", O, Cut.Edges[size_t(O)].Highway.c_str(), Cut.Edges[size_t(O)].HalfWidth / 100.0, KindOf(Cut.Edges[size_t(O)])); }
+					}
+					Options.Log(georoads::Format("[RibbonWatch] road %d %s '%s' kind %d layer %d half %.1f m, %.1f m long, %d points, from %.0f,%.0f to %.0f,%.0f; plain:%s%s", E, Edge.Highway.c_str(), Edge.Name.c_str(), KindOf(Edge), Edge.Layer,
+						Edge.HalfWidth / 100.0, Length(Edge.Points) / 100.0, int32_t(Edge.Points.size()), Edge.Points.front().X, Edge.Points.front().Y, Edge.Points.back().X, Edge.Points.back().Y, Runs[size_t(E)].empty() ? " none" : "", Text.c_str()));
+				}
+			}
+			for (int32_t E = 0; E < Before; ++E)
+			{
+				if (Whole2(E))
+				{
+					RoadLength += Length(Cut.Edges[size_t(E)].Points);
+				}
+				if (Runs[size_t(E)].empty())
+				{
+					continue;
+				}
+				const double Long = Length(Cut.Edges[size_t(E)].Points);
+				// (from the far end back, so the road itself is always the part nearest its start)
+				for (size_t r = Runs[size_t(E)].size(); r-- > 0;)
+				{
+					const double From = Runs[size_t(E)][r].first, To = Runs[size_t(E)][r].second;
+					if (To < Long - 1.0)
+					{
+						Split(E, To);
+					}
+					const int32_t Tail = To < Long - 1.0 ? int32_t(Cut.Edges.size()) - 1 : -1;
+					const int32_t Ribbon = From > 1.0 ? Split(E, From) : E;
+					Plain[size_t(Ribbon)] = 1;
+					++NumRibbons;
+					RibbonLength += To - From;
+					// (the sheet either side runs StubOverlap on under the ribbon, at the same height: cut square on a bend, the two
+					// ends left a wedge of nothing on its outside, a slit across the road's edge)
+					const RoadEdge& Band = Cut.Edges[size_t(Ribbon)];
+					for (const bool bAtStart : { true, false })
+					{
+						const int32_t Sheet = bAtStart ? (Ribbon != E ? E : -1) : Tail;
+						if (Sheet < 0)
+						{
+							continue;
+						}
+						const std::vector<Vec2> Line = FromEnd(Band, bAtStart, StubOverlap);
+						if (Line.size() < 2)
+						{
+							continue;
+						}
+						const int32_t Count = int32_t(Band.Points.size());
+						// (the height at the end of that line: on the piece of the ribbon it ends on)
+						const int32_t Piece = std::min(int32_t(Line.size()) - 2, Count - 2);
+						const int32_t A = bAtStart ? Piece : Count - 1 - Piece, B = bAtStart ? Piece + 1 : Count - 2 - Piece;
+						const double Step = georoads::Distance(Band.Points[size_t(A)], Band.Points[size_t(B)]);
+						const double T = Step > 1e-6 ? georoads::Distance(Band.Points[size_t(A)], Line.back()) / Step : 0.0;
+						const float Height = Band.Heights[size_t(A)] + (Band.Heights[size_t(B)] - Band.Heights[size_t(A)]) * float(std::clamp(T, 0.0, 1.0));
+						RoadEdge& Under = Cut.Edges[size_t(Sheet)];
+						if (bAtStart)
+						{
+							for (size_t k = 1; k < Line.size(); ++k)
+							{
+								Under.Points.push_back(Line[k]);
+								Under.Heights.push_back(k + 1 < Line.size() ? Band.Heights[k] : Height);
+							}
+						}
+						else
+						{
+							for (size_t k = 1; k < Line.size(); ++k)
+							{
+								Under.Points.insert(Under.Points.begin(), Line[k]);
+								Under.Heights.insert(Under.Heights.begin(), k + 1 < Line.size() ? Band.Heights[size_t(Count) - 1 - k] : Height);
+							}
+						}
+					}
+				}
 			}
 		}
 		const RoadGraph& Graph = Cut;
@@ -1243,6 +1688,10 @@ namespace geomesh
 		// rock, a loop ramp over its own road. One skin can't be two heights at one spot, so they never share a level
 		std::vector<std::vector<int32_t>> Stacked(Graph.Edges.size());
 		int32_t NumStacked = 0;
+		// (and roads whose tarmac touches, or nearly, at about one height: one sheet, joined at a node or not. A road that
+		// stops in another's tarmac with no junction drawn, two roads side by side: as one sheet for the whole area they were
+		// one surface anyway; with a sheet a junction, each was laid on its own, one over the other, a step where they meet)
+		std::vector<std::pair<int32_t, int32_t>> Touching;
 		for (int32_t K = 0; K < 3; ++K)
 		{
 			std::vector<int32_t> OfKind;
@@ -1278,6 +1727,22 @@ namespace geomesh
 								++NumStacked;
 							}
 						}
+						if (NumRibbons > 0 && !Plain[size_t(E)])
+						{
+							const Vec2 Along = (B - A).Normal(), Side(-Along.Y, Along.X);
+							for (const Vec2& P : { A + (B - A) * T + Side * double(Edge.HalfWidth), A + (B - A) * T - Side * double(Edge.HalfWidth), A + (B - A) * T })
+							{
+								All.Nearby(P, Scratch);
+								for (const Field::Near& N : Scratch)
+								{
+									if (N.Edge != E && !Plain[size_t(N.Edge)] && N.Distance < Graph.Edges[size_t(N.Edge)].HalfWidth + Reach && std::fabs(N.Height - Own) <= StackRise
+										&& (Touching.empty() || Touching.back() != std::pair<int32_t, int32_t>(E, N.Edge)))
+									{
+										Touching.push_back({ E, N.Edge });
+									}
+								}
+							}
+						}
 					}
 				}
 			}
@@ -1290,43 +1755,51 @@ namespace geomesh
 			Members[size_t(E)] = { E };
 		}
 		int32_t NumKeptApart = 0;
+		auto Join = [&](int32_t EdgeA, int32_t EdgeB)
+		{
+			int32_t RA = Find(EdgeA), RB = Find(EdgeB);
+			if (RA == RB)
+			{
+				return;
+			}
+			if (Members[size_t(RA)].size() > Members[size_t(RB)].size())
+			{
+				std::swap(RA, RB);
+			}
+			bool bClash = false;
+			for (const int32_t E : Members[size_t(RA)])
+			{
+				for (const int32_t O : Stacked[size_t(E)])
+				{
+					bClash |= Find(O) == RB;
+				}
+			}
+			if (bClash)
+			{
+				++NumKeptApart;
+				return;
+			}
+			Parent[size_t(RA)] = RB;
+			Members[size_t(RB)].insert(Members[size_t(RB)].end(), Members[size_t(RA)].begin(), Members[size_t(RA)].end());
+			Members[size_t(RA)].clear();
+		};
 		for (const georoads::RoadNode& Node : Graph.Nodes)
 		{
 			for (size_t a = 0; a < Node.Edges.size(); ++a)
 			{
 				for (size_t b = a + 1; b < Node.Edges.size(); ++b)
 				{
-					if (Kind(Node.Edges[a]) != Kind(Node.Edges[b]))
+					if (Kind(Node.Edges[a]) != Kind(Node.Edges[b]) || Plain[size_t(Node.Edges[a])] || Plain[size_t(Node.Edges[b])])
 					{
-						continue;
+						continue;	// (another kind of road; or a plain stretch, which is a ribbon of its own)
 					}
-					int32_t RA = Find(Node.Edges[a]), RB = Find(Node.Edges[b]);
-					if (RA == RB)
-					{
-						continue;
-					}
-					if (Members[size_t(RA)].size() > Members[size_t(RB)].size())
-					{
-						std::swap(RA, RB);
-					}
-					bool bClash = false;
-					for (const int32_t E : Members[size_t(RA)])
-					{
-						for (const int32_t O : Stacked[size_t(E)])
-						{
-							bClash |= Find(O) == RB;
-						}
-					}
-					if (bClash)
-					{
-						++NumKeptApart;
-						continue;
-					}
-					Parent[size_t(RA)] = RB;
-					Members[size_t(RB)].insert(Members[size_t(RB)].end(), Members[size_t(RA)].begin(), Members[size_t(RA)].end());
-					Members[size_t(RA)].clear();
+					Join(Node.Edges[a], Node.Edges[b]);
 				}
 			}
+		}
+		for (const std::pair<int32_t, int32_t>& Pair : Touching)
+		{
+			Join(Pair.first, Pair.second);
 		}
 		std::map<int32_t, std::vector<int32_t>> Levels;
 		for (int32_t E = 0; E < NumEdges; ++E)
@@ -1349,7 +1822,7 @@ namespace geomesh
 		{
 			MeshData Roads[NumSurfaces];
 			MeshData Skirts;
-			int32_t Gaps = 0, Corners = 0, Triangles = 0, Slits = 0, Rounds = 0;
+			int32_t Gaps = 0, Corners = 0, Triangles = 0, Slits = 0, Rounds = 0, Ribbons = 0;
 			double Seconds[4] = {};	// (outline, mesh, heights, solve)
 			double Parts[6] = {};
 		};
@@ -1365,6 +1838,139 @@ namespace geomesh
 				R.Seconds[Which] += std::chrono::duration<double>(Now - Clock).count();
 				Clock = Now;
 			};
+			if (Edges.size() == 1 && Plain[size_t(Edges[0])])
+			{
+				// a plain stretch: a cross-section wherever its line turns or its slope changes, its two edges at the road's own
+				// height there, two triangles between each and the next; a skirt down each side and across each end
+				const int32_t E = Edges[0];
+				const RoadEdge& Road = Graph.Edges[size_t(E)];
+				const int32_t N = int32_t(Road.Points.size());
+				std::vector<double> S(size_t(N), 0.0);
+				for (int32_t k = 1; k < N; ++k)
+				{
+					S[size_t(k)] = S[size_t(k) - 1] + georoads::Distance(Road.Points[size_t(k) - 1], Road.Points[size_t(k)]);
+				}
+				// its line and heights every RibbonFine at most (and at each of its own points), the heights eased: twice the
+				// average over RibbonEase either side, less near an end, nothing at it
+				const double Long = S.back();
+				std::vector<Vec2> Line;
+				std::vector<double> At, High;
+				for (int32_t k = 0; k + 1 < N; ++k)
+				{
+					const int32_t Steps = std::max(1, int32_t(std::ceil((S[size_t(k) + 1] - S[size_t(k)]) / RibbonFine)));
+					for (int32_t j = 0; j < Steps; ++j)
+					{
+						const double T = double(j) / Steps;
+						Line.push_back(Road.Points[size_t(k)] + (Road.Points[size_t(k) + 1] - Road.Points[size_t(k)]) * T);
+						At.push_back(S[size_t(k)] + (S[size_t(k) + 1] - S[size_t(k)]) * T);
+						High.push_back(Road.Heights[size_t(k)] + (Road.Heights[size_t(k) + 1] - Road.Heights[size_t(k)]) * T);
+					}
+				}
+				Line.push_back(Road.Points.back());
+				At.push_back(Long);
+				High.push_back(Road.Heights.back());
+				const int32_t Fine = int32_t(Line.size());
+				for (int32_t Pass = 0; Pass < 2; ++Pass)
+				{
+					// (the mean height over a window: the area under the heights, piece by piece, between its two ends)
+					std::vector<double> Area(static_cast<size_t>(Fine), 0.0);
+					for (int32_t i = 1; i < Fine; ++i)
+					{
+						Area[size_t(i)] = Area[size_t(i) - 1] + 0.5 * (High[size_t(i)] + High[size_t(i) - 1]) * (At[size_t(i)] - At[size_t(i) - 1]);
+					}
+					auto AreaTo = [&](double Where)
+					{
+						const int32_t i = std::clamp(int32_t(std::upper_bound(At.begin(), At.end(), Where) - At.begin()) - 1, 0, Fine - 2);
+						const double T = (Where - At[size_t(i)]) / std::max(1e-6, At[size_t(i) + 1] - At[size_t(i)]);
+						const double H = High[size_t(i)] + (High[size_t(i) + 1] - High[size_t(i)]) * T;
+						return Area[size_t(i)] + 0.5 * (High[size_t(i)] + H) * (Where - At[size_t(i)]);
+					};
+					std::vector<double> Eased(High);
+					for (int32_t i = 1; i + 1 < Fine; ++i)
+					{
+						const double W = std::min({ RibbonEase, At[size_t(i)], Long - At[size_t(i)] });
+						if (W > 1.0)
+						{
+							Eased[size_t(i)] = (AreaTo(At[size_t(i)] + W) - AreaTo(At[size_t(i)] - W)) / (2.0 * W);
+						}
+					}
+					High = std::move(Eased);
+				}
+				std::vector<int32_t> Keep{ 0 };
+				for (int32_t i = 1; i + 1 < Fine; ++i)
+				{
+					// (leaving out i: every point left out since the last one kept stays on the line from it to i + 1, from above and in height)
+					const int32_t K = Keep.back();
+					const Vec2 A = Line[size_t(K)], AB = Line[size_t(i) + 1] - A;
+					const double L = AB.Size();
+					bool bStraight = L > 1e-6 && At[size_t(i) + 1] - At[size_t(K)] <= RibbonStep;
+					for (int32_t k = K + 1; k <= i && bStraight; ++k)
+					{
+						const Vec2 AP = Line[size_t(k)] - A;
+						const double Run = (At[size_t(k)] - At[size_t(K)]) / std::max(1e-6, At[size_t(i) + 1] - At[size_t(K)]);
+						const double Straight = High[size_t(K)] + (High[size_t(i) + 1] - High[size_t(K)]) * Run;
+						bStraight = std::fabs(AP.X * AB.Y - AP.Y * AB.X) / L <= RibbonPlan && std::fabs(High[size_t(k)] - Straight) <= RibbonRise;
+					}
+					if (!bStraight)
+					{
+						Keep.push_back(i);
+					}
+				}
+				Keep.push_back(Fine - 1);
+				const int32_t M = int32_t(Keep.size());
+				std::vector<Vec3f> Left(static_cast<size_t>(M)), Right(static_cast<size_t>(M));
+				for (int32_t m = 0; m < M; ++m)
+				{
+					const Vec2 P = Line[size_t(Keep[size_t(m)])];
+					// (at its two ends square to the road's own line there, as the sheet it meets is cut)
+					const Vec2 Onward = m + 1 < M ? (Line[size_t(Keep[size_t(m) + 1])] - P).Normal() : (P - Line[size_t(Fine) - 2]).Normal();
+					const Vec2 Back = m == 0 ? (Line[1] - P).Normal() : m + 1 < M ? (P - Line[size_t(Keep[size_t(m) - 1])]).Normal() : Onward;
+					const Vec2 Along = m == 0 ? Back : (Back + Onward).Normal();
+					// (at a turn the edge is where the two straight edges either side of it meet)
+					const double Mitre = 1.0 / std::max(0.5, georoads::Dot(Along, m == 0 ? Back : Onward));
+					const Vec2 Side = Vec2(-Along.Y, Along.X) * (double(Road.HalfWidth) * Mitre);
+					const float Z = float(High[size_t(Keep[size_t(m)])]) + RoadOffset;
+					Left[size_t(m)] = Vec3f(float(P.X + Side.X), float(P.Y + Side.Y), Z);
+					Right[size_t(m)] = Vec3f(float(P.X - Side.X), float(P.Y - Side.Y), Z);
+				}
+				MeshData& Into = R.Roads[std::clamp(int32_t(Road.Kind), 0, NumSurfaces - 1)];
+				Into.Tag = E;
+				R.Skirts.Tag = E;
+				auto UV = [](const Vec3f& P) { return Vec2f{ P.X / 400.0f, P.Y / 400.0f }; };
+				auto Face = [&](const Vec3f& A, const Vec3f& B, const Vec3f& C)
+				{
+					Vec3f Normal = geoground::Cross(B - A, C - A);
+					Normal = (Normal.Z < 0.0f ? Normal * -1.0f : Normal).Normal();
+					Into.AddTriangle(A, B, C, Normal, UV(A), UV(B), UV(C));
+					++R.Triangles;
+				};
+				const float Depth = Kind(E) == 1 ? DeckSkirt : SkirtDepth;
+				auto Skirt = [&](const Vec3f& A, const Vec3f& B)
+				{
+					// (the road on the left of A to B: the skirt faces right)
+					const Vec2 Along(B.X - A.X, B.Y - A.Y);
+					if (georoads::Dot(Along, Along) < 1.0)
+					{
+						return;
+					}
+					const Vec2 Out2 = Vec2(Along.Y, -Along.X).Normal();
+					const Vec3f Outward(float(Out2.X), float(Out2.Y), 0.0f);
+					const Vec3f A2(A.X, A.Y, A.Z - Depth), B2(B.X, B.Y, B.Z - Depth);
+					R.Skirts.AddTriangle(A, B, B2, Outward, Vec2f{ 0, 0 }, Vec2f{ 1, 0 }, Vec2f{ 1, 1 });
+					R.Skirts.AddTriangle(A, B2, A2, Outward, Vec2f{ 0, 0 }, Vec2f{ 1, 1 }, Vec2f{ 0, 1 });
+				};
+				for (int32_t m = 0; m + 1 < M; ++m)
+				{
+					Face(Right[size_t(m)], Right[size_t(m) + 1], Left[size_t(m) + 1]);
+					Face(Right[size_t(m)], Left[size_t(m) + 1], Left[size_t(m)]);
+					Skirt(Right[size_t(m)], Right[size_t(m) + 1]);
+					Skirt(Left[size_t(m) + 1], Left[size_t(m)]);
+				}
+				Skirt(Left[0], Right[0]);
+				Skirt(Right[size_t(M) - 1], Left[size_t(M) - 1]);
+				R.Ribbons = 1;
+				return;
+			}
 			Field Heights;
 			Heights.Seams = &Seams;
 			Heights.Build(Graph, Edges);
@@ -1529,6 +2135,13 @@ namespace geomesh
 		}
 		if (Options.Log)
 		{
+			int32_t RibbonTriangles = 0;
+			for (const Made& R : Results)
+			{
+				RibbonTriangles += R.Ribbons ? R.Triangles : 0;
+			}
+			Options.Log(georoads::Format("[Roads] one skin: %d plain stretches made as ribbons (%.1f of %.1f km of road, %d triangles); the sheets round junctions and close roads have the rest",
+				NumRibbons, RibbonLength / 100000.0, RoadLength / 100000.0, RibbonTriangles));
 			Options.Log(georoads::Format("[Roads] one skin: a junction is one piece: %d roads of another kind than their junction (a tunnel or a bridge meeting the open) joined to its sheet over their first metres", NumStubs));
 			Options.Log(georoads::Format("[Roads] one skin, work by step (summed over the levels): outline %.1f s, mesh %.1f s, heights %.1f s, solve %.1f s; levels found in %.1f s",
 				Seconds[0], Seconds[1], Seconds[2], Seconds[3], LevelsSeconds));

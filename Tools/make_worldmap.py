@@ -1,34 +1,35 @@
-# Draws the world map's pictures (the game's map screen): the whole world from Natural Earth (public domain): land and
-# sea, ice, towns' built-up areas, lakes, rivers, country and province borders, main roads; at 7 zoom levels, in 256 px
+# Draws the world map's pictures (the game's map screen): the whole world from Natural Earth (public domain): the land
+# in the colours of what is on it (forest, grass, desert, ice: Natural Earth II's land cover picture with its shaded
+# relief, NE2_HR_LC_SR_W.tif, cut to the coast's own line so the shore stays crisp) on a plain sea,
+# lakes, rivers, country and province borders, main roads; at 7 zoom levels, in 256 px
 # tiles on a plain latitude/longitude grid (as the map screen draws: it squeezes them sideways by the latitude, as it
 # does everything). Only tiles with land in them are kept (the sea is the map's own colour) and packed into one file,
 # worldmap.bin, for the game to read a tile at a time:
 #   "GDWM", count (int32), then count x (key int32: level << 24 | x << 12 | y, offset int64, length int32), then the
 #   tiles (WebP)
 # and the places for its labels, worldmap_places.json ([name, lat, lon, min level, population] each).
-#   python Tools/make_worldmap.py [Natural Earth GeoJSON folder] [out folder]
+#   python Tools/make_worldmap.py [Natural Earth GeoJSON folder] [out folder] [the land cover picture]
 import json, math, os, struct, sys, time
 from io import BytesIO
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance
 from shapely.geometry import shape, box
 from shapely.strtree import STRtree
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else 'D:/GeodriveData/naturalearth'
 OUT = sys.argv[2] if len(sys.argv) > 2 else 'D:/GeodriveData/worldmap'
+COVER = sys.argv[3] if len(sys.argv) > 3 else 'D:/GeodriveData/naturalearth_raster/NE2_HR_LC_SR_W.tif'
 LEVELS = 7		# 0-6: 1.4 to 91 px a degree
 TILE = 256
 SS = 2			# (drawn twice the size, then shrunk: smooth edges)
 BLOCK = 8		# tiles a side drawn at once
 
-SEA = (166, 198, 222)
-LAND = (238, 235, 226)
-ICE = (250, 251, 252)
-TOWN = (224, 214, 202)
-RIVER = (136, 178, 214)
-BORDER = (142, 118, 150)
-PROVINCE = (196, 184, 200)
-ROAD = (214, 132, 52)
-MINOR_ROAD = (222, 176, 112)
+SEA = (112, 166, 204)	# (world_map.gd's SEA: the same)
+LAND = (238, 235, 226)	# (only where the land cover picture has nothing)
+RIVER = (96, 150, 200)
+BORDER = (84, 62, 96)
+PROVINCE = (128, 112, 136)
+ROAD = (232, 138, 44)
+MINOR_ROAD = (244, 214, 150)
 
 
 def load(name, keep=None):
@@ -72,13 +73,17 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     print('reading Natural Earth')
     land = {0: tree(load('ne_110m_land')), 2: tree(load('ne_50m_land')), 4: tree(load('ne_10m_land') + load('ne_10m_minor_islands'))}
-    ice = tree(load('ne_10m_glaciated_areas'))
-    towns = tree(load('ne_10m_urban_areas'))
     lakes = tree(load('ne_10m_lakes'))
     rivers = tree(load('ne_10m_rivers_lake_centerlines'))
     borders = tree(load('ne_10m_admin_0_boundary_lines_land'))
     provinces = tree(load('ne_10m_admin_1_states_provinces_lines'))
     roads = tree(load('ne_10m_roads', lambda p: p.get('type') in ('Major Highway', 'Secondary Highway', 'Road', 'Beltway', 'Bypass', 'Track')))
+
+    # the land's colours: the whole world, a degree a degree, 180 west and 90 north at its corner
+    Image.MAX_IMAGE_PIXELS = None
+    cover = Image.open(COVER).convert('RGB')
+    cover_ppd = cover.size[0] / 360.0
+    print('  land cover: %d x %d (%.0f px a degree)' % (cover.size[0], cover.size[1], cover_ppd))
 
     entries = []
     blob = BytesIO()
@@ -124,14 +129,23 @@ def main():
                         for line in lines(g):
                             draw.line(xy(line.coords), fill=colour, width=max(1, int(round(width * SS))), joint='curve')
 
-                image = Image.new('RGB', (w, h), SEA)
-                draw = ImageDraw.Draw(image)
-                if fill(land_tree, LAND, draw) == 0:
+                # the land: its cover's colours inside the coast's line (drawn as a mask), the sea plain round it
+                mask = Image.new('L', (w, h), 0)
+                mask_draw = ImageDraw.Draw(mask)
+                t, items = land_tree
+                hits = t.query(area)
+                if len(hits) == 0:
                     continue	# (all sea)
-                if level >= 2:
-                    fill(ice, ICE, draw)
-                if level >= 4:
-                    fill(towns, TOWN, draw)
+                for i in hits:
+                    for poly in polys(items[i][0]):
+                        mask_draw.polygon(xy(poly.exterior.coords), fill=255)
+                        for hole in poly.interiors:
+                            mask_draw.polygon(xy(hole.coords), fill=0)
+                patch = cover.crop((int(math.floor((west + 180.0) * cover_ppd)), int(math.floor((90.0 - north) * cover_ppd)),
+                    int(math.ceil((east + 180.0) * cover_ppd)), int(math.ceil((90.0 - south) * cover_ppd))))
+                patch = ImageEnhance.Color(patch.resize((w, h), Image.BICUBIC)).enhance(1.25)	# (a little richer: a game's map)
+                image = Image.composite(patch, Image.new('RGB', (w, h), SEA), mask)
+                draw = ImageDraw.Draw(image)
                 if level >= 2:
                     fill(lakes, SEA, draw, lambda p: (p.get('scalerank') or 9) <= level + 2)
                 if level >= 3:

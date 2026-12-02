@@ -17,14 +17,22 @@ static func make() -> ShaderMaterial:
 	if material:
 		return material
 	material = ShaderMaterial.new()
-	material.shader = load("res://ground.gdshader")
-	for kind in ["grass", "sand", "rock"]:
-		var colour: Texture2D = load(FOLDER + kind + "_color.jpg")
-		material.set_shader_parameter(kind + "_color", colour)
-		material.set_shader_parameter(kind + "_normal", load(FOLDER + kind + "_normal.jpg"))
-		material.set_shader_parameter(kind + "_mean", mean_colour(colour))
+	refresh()
 	material.set_shader_parameter("noise", _noise())
 	return material
+
+
+# The shader and its textures, as the picture style has them (pixel_look.gd): set again when the style changes, the
+# ground already built changing with it
+static func refresh() -> void:
+	if material == null:
+		return
+	material.shader = PixelLook.shader("res://ground.gdshader")
+	for kind in ["grass", "sand", "rock"]:
+		var colour: Texture2D = PixelLook.colour("ground", kind)
+		material.set_shader_parameter(kind + "_color", colour)
+		material.set_shader_parameter(kind + "_normal", PixelLook.normal("ground", kind))
+		material.set_shader_parameter(kind + "_mean", mean_colour(colour))
 
 
 static func apply(level: int) -> void:

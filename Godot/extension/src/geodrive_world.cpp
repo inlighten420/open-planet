@@ -642,6 +642,7 @@ namespace
 struct GeodriveWorld::State
 {
 	std::string CacheDir;
+	double RoadStoreLimitBytes = 8.0 * 1024.0 * 1024.0 * 1024.0;	// (the solved roads and their surfaces kept in Cache/roads: 8 GB unless set)
 
 	// the M map's roads, sorted once per piece (not every frame): the main roads, and the named ones longest first
 	struct MapRoad
@@ -1151,10 +1152,27 @@ struct GeodriveWorld::State
 			{
 				return false;
 			}
-			Out.assign(std::istreambuf_iterator<char>(File), std::istreambuf_iterator<char>());
-			return !Out.empty();
+			File.seekg(0, std::ios::end);
+			const std::streamoff Size = File.tellg();
+			File.seekg(0, std::ios::beg);
+			Out.resize(Size > 0 ? static_cast<size_t>(Size) : 0);
+			if (Size > 0)
+			{
+				File.read(reinterpret_cast<char*>(Out.data()), Size);
+			}
+			if (!File || Out.empty())
+			{
+				Out.clear();
+				return false;
+			}
+			// (used just now: the last to be cleared when the store is over its limit)
+			std::error_code Ignored;
+			std::filesystem::last_write_time(SolveDir / (Key + ".roadbin"), std::filesystem::file_time_type::clock::now(), Ignored);
+			return true;
 		};
-		Request.WriteRoadSolve = [SolveDir](const std::string& Key, const std::vector<uint8_t>& Bytes)
+		const double StoreLimit = RoadStoreLimitBytes;
+		Request.CodeMark = LibraryBuildMark();
+		Request.WriteRoadSolve = [SolveDir, StoreLimit](const std::string& Key, const std::vector<uint8_t>& Bytes)
 		{
 			std::error_code Ignored;
 			std::filesystem::create_directories(SolveDir, Ignored);
@@ -1176,6 +1194,32 @@ struct GeodriveWorld::State
 				if (Name.rfind(Box, 0) == 0 && Name != Final.filename().string())
 				{
 					std::filesystem::remove(Entry.path(), Ignored);
+				}
+			}
+			// (the store kept within its limit: the places not visited for longest go first, this one never)
+			struct Kept { std::filesystem::path Path; std::filesystem::file_time_type Used; double Size; };
+			std::vector<Kept> All;
+			double Total = 0.0;
+			for (const std::filesystem::directory_entry& Entry : std::filesystem::directory_iterator(SolveDir, Ignored))
+			{
+				std::error_code Failed;
+				const double Size = static_cast<double>(Entry.file_size(Failed));
+				if (Failed || !Entry.is_regular_file(Failed))
+				{
+					continue;
+				}
+				Total += Size;
+				if (Entry.path().filename() != Final.filename())
+				{
+					All.push_back({ Entry.path(), Entry.last_write_time(Failed), Size });
+				}
+			}
+			std::sort(All.begin(), All.end(), [](const Kept& A, const Kept& B) { return A.Used < B.Used; });
+			for (size_t k = 0; k < All.size() && Total > StoreLimit; ++k)
+			{
+				if (std::filesystem::remove(All[k].Path, Ignored))
+				{
+					Total -= All[k].Size;
 				}
 			}
 		};
@@ -1465,6 +1509,8 @@ void GeodriveWorld::_bind_methods()
 {
 	ClassDB::bind_method(D_METHOD("set_cache_dir", "dir"), &GeodriveWorld::set_cache_dir);
 	ClassDB::bind_method(D_METHOD("get_cache_dir"), &GeodriveWorld::get_cache_dir);
+	ClassDB::bind_method(D_METHOD("set_road_store_limit_gb", "gb"), &GeodriveWorld::set_road_store_limit_gb);
+	ClassDB::bind_method(D_METHOD("get_road_store_limit_gb"), &GeodriveWorld::get_road_store_limit_gb);
 	ClassDB::bind_method(D_METHOD("set_piece_km", "km"), &GeodriveWorld::set_piece_km);
 	ClassDB::bind_method(D_METHOD("get_piece_km"), &GeodriveWorld::get_piece_km);
 	ClassDB::bind_method(D_METHOD("set_building_distance", "metres"), &GeodriveWorld::set_building_distance);
@@ -1512,6 +1558,7 @@ void GeodriveWorld::_bind_methods()
 	ClassDB::bind_method(D_METHOD("collision_status", "position"), &GeodriveWorld::collision_status);
 	ClassDB::bind_static_method("GeodriveWorld", D_METHOD("areas"), &GeodriveWorld::areas);
 	ADD_PROPERTY(PropertyInfo(Variant::STRING, "cache_dir"), "set_cache_dir", "get_cache_dir");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "road_store_limit_gb"), "set_road_store_limit_gb", "get_road_store_limit_gb");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "piece_km"), "set_piece_km", "get_piece_km");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "building_distance"), "set_building_distance", "get_building_distance");
 	ClassDB::bind_method(D_METHOD("set_verbose", "on"), &GeodriveWorld::set_verbose);
@@ -1573,6 +1620,8 @@ void GeodriveWorld::_bind_methods()
 
 void GeodriveWorld::set_cache_dir(const String& Dir) { World->CacheDir = Dir.utf8().get_data(); }
 String GeodriveWorld::get_cache_dir() const { return String::utf8(World->CacheDir.c_str()); }
+void GeodriveWorld::set_road_store_limit_gb(double GB) { World->RoadStoreLimitBytes = std::max(0.5, GB) * 1024.0 * 1024.0 * 1024.0; }
+double GeodriveWorld::get_road_store_limit_gb() const { return World->RoadStoreLimitBytes / (1024.0 * 1024.0 * 1024.0); }
 void GeodriveWorld::set_piece_km(double Km) { World->PieceKm = Km; }
 double GeodriveWorld::get_piece_km() const { return World->PieceKm; }
 double GeodriveWorld::get_building_distance() const { return World->BuildingsDrawnTo; }
@@ -4023,6 +4072,20 @@ Dictionary GeodriveWorld::get_country() const
 double GeodriveWorld::get_game_memory() { return ProcessMemoryBytes(); }
 double GeodriveWorld::get_game_cpu() { return ProcessCpuPercent(); }
 
+/** Which pieces these are, as one number: the plant maps and the painted road map are made again when it changes. By the
+ *  pieces' own numbers, not how many there are: a new area starts with one piece, as the last did, and near the middle of
+ *  the maps' grids, as the last did, so by the count alone its maps were never made again: the old area's far trees hung
+ *  in the new one's sky (at the old hills' heights) and its roads stayed painted on the ground until the player moved */
+static size_t PiecesStamp(const std::vector<PiecePtr>& Pieces)
+{
+	size_t Stamp = Pieces.size();
+	for (const PiecePtr& Piece : Pieces)
+	{
+		Stamp = Stamp * 1000003u + static_cast<size_t>(Piece->Core->Number) + 1u;
+	}
+	return Stamp;
+}
+
 bool GeodriveWorld::UpdatePlantMap(bool bFar)
 {
 	State& S = *World;
@@ -4066,7 +4129,7 @@ bool GeodriveWorld::UpdatePlantMap(bool bFar)
 	const double Span = Cell * N;
 	const Vec2 Focus = S.Drive(S.Focus);
 	const Vec2 Wanted(std::floor((Focus.X - Span * 0.5) / W.Grid + 0.5) * W.Grid, std::floor((Focus.Y - Span * 0.5) / W.Grid + 0.5) * W.Grid);
-	if (W.Texture.is_valid() && Wanted.X == W.Min.X && Wanted.Y == W.Min.Y && W.Pieces == S.Pieces.size())
+	if (W.Texture.is_valid() && Wanted.X == W.Min.X && Wanted.Y == W.Min.Y && W.Pieces == PiecesStamp(S.Pieces))
 	{
 		return false;
 	}
@@ -4089,7 +4152,7 @@ bool GeodriveWorld::UpdatePlantMap(bool bFar)
 		};
 		State::PlantWindow::Made Out;
 		Out.Min = Wanted;
-		Out.Pieces = Pieces.size();
+		Out.Pieces = PiecesStamp(Pieces);
 		Out.Texels.assign(size_t(N) * N * 4, 0);
 		Out.Heights.assign(size_t(N) * N * 2, 0.0f);
 		uint8_t* To = Out.Texels.data();
@@ -4248,7 +4311,7 @@ void GeodriveWorld::UpdateRoadMap()
 	const Vec2 Focus = S.Drive(S.Focus);
 	const double Grid = 500000.0;	// cm: its corner on a 5 km grid
 	const Vec2 Wanted(std::floor((Focus.X - Span * 0.5) / Grid + 0.5) * Grid, std::floor((Focus.Y - Span * 0.5) / Grid + 0.5) * Grid);
-	if (W.Texture.is_valid() && Wanted.X == W.Min.X && Wanted.Y == W.Min.Y && W.Pieces == S.Pieces.size())
+	if (W.Texture.is_valid() && Wanted.X == W.Min.X && Wanted.Y == W.Min.Y && W.Pieces == PiecesStamp(S.Pieces))
 	{
 		return;
 	}
@@ -4266,7 +4329,7 @@ void GeodriveWorld::UpdateRoadMap()
 		const auto Start = std::chrono::steady_clock::now();
 		State::RoadWindow::Made Out;
 		Out.Min = Wanted;
-		Out.Pieces = Pieces.size();
+		Out.Pieces = PiecesStamp(Pieces);
 		// each cell: the offset to the nearest road's centre (east, south; m) and that road's half width, so the shader
 		// draws a road's edge exactly where it is at any distance (a straight road's offset changes evenly from cell to
 		// cell, so blending between cells is exact: the way crisp text is drawn from a small map). RGBA8: R, G the offset

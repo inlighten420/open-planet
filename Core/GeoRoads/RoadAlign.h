@@ -19,6 +19,9 @@ namespace georoads
 	 *  a hairpin keeps a car's limit); a tunnel, drawn from memory, may move further from the map's line. Roundabout rings are left to
 	 *  their template, which makes them round. Pieces too short to fit (under 8 m as a street) keep the map's line. Safe on a
 	 *  worker thread.
+	 *
+	 *  With a Store the laid lines are kept: the next load of the same roads (the same lines, limits and holds going in, laid by
+	 *  the same build of this file) reads them back instead of laying them again, and comes out the same to the last bit.
 	 */
-	void AlignRoads(RoadGraph& Graph, const ParallelForFn& ParallelFor, const LogFn& Log);
+	void AlignRoads(RoadGraph& Graph, const ParallelForFn& ParallelFor, const LogFn& Log, const WorkStore& Store = WorkStore());
 }

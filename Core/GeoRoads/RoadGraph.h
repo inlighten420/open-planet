@@ -267,6 +267,14 @@ namespace georoads
 	/** A line for the host's log */
 	using LogFn = std::function<void(const std::string& Line)>;
 
+	/** Somewhere a step keeps its finished work between loads (optional, both or neither): Read gives back what Write was last
+	 *  given for this piece of the world, or false. The step itself checks that what it reads was made from the same roads */
+	struct WorkStore
+	{
+		std::function<bool(std::vector<uint8_t>& Out)> Read;
+		std::function<void(const std::vector<uint8_t>& Bytes)> Write;
+	};
+
 	/** printf into a std::string */
 	std::string Format(const char* Pattern, ...);
 

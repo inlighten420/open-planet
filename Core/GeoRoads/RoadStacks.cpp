@@ -6,6 +6,7 @@
 #include "RoadPlaces.h"
 
 #include <algorithm>
+#include <iterator>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -243,6 +244,218 @@ namespace georoads
 		}
 
 		/**
+		 *  A symmetric positive matrix factorised whole (L D L'), so each round's heights are worked out directly: two sweeps
+		 *  down and up the factor in place of conjugate gradients' dozens to hundreds of multiplies. The order the points are
+		 *  taken in decides how much the factor fills in: the point with the fewest neighbours left is taken next (minimum
+		 *  degree), which on a road network (points along roads, roads meeting at junctions) keeps it a few times the matrix.
+		 *  Analyse once for a pattern, Factor each time its values change, Solve as often as needed.
+		 */
+		struct Direct
+		{
+			int32_t N = 0;
+			std::vector<int32_t> Order, Place;	// (the point taken i-th; where each point is taken)
+			std::vector<int32_t> ColumnStart, Rows;	// (L by columns, in the order taken: the rows under the diagonal, rising)
+			std::vector<int32_t> AcrossStart, AcrossColumn, AcrossSlot;	// (L by rows: each row's columns, and where in Rows/Values)
+			std::vector<double> Values, D, Work;
+
+			/** False when the factor would be over MostEntries (the caller keeps its other method) */
+			bool Analyse(const Sparse& M, int64_t MostEntries)
+			{
+				N = static_cast<int32_t>(M.RowStart.size()) - 1;
+				std::vector<std::vector<int32_t>> Near(N);
+				for (int32_t Row = 0; Row < N; ++Row)
+				{
+					for (int32_t i = M.RowStart[Row]; i < M.RowStart[Row + 1]; ++i)
+					{
+						if (M.Columns[i] != Row)
+						{
+							Near[Row].push_back(M.Columns[i]);	// (rising already: the matrix's columns are sorted)
+						}
+					}
+				}
+				using Entry2 = std::pair<int32_t, int32_t>;	// (neighbours left, point)
+				std::priority_queue<Entry2, std::vector<Entry2>, std::greater<Entry2>> Queue;
+				for (int32_t v = 0; v < N; ++v)
+				{
+					Queue.push({ static_cast<int32_t>(Near[v].size()), v });
+				}
+				std::vector<uint8_t> Taken(N, 0);
+				std::vector<std::vector<int32_t>> Under(N);	// (by the place taken: the points under it, as points)
+				Order.clear();
+				Place.assign(N, -1);
+				std::vector<int32_t> Merged;
+				int64_t Entries = 0;
+				while (static_cast<int32_t>(Order.size()) < N)
+				{
+					const Entry2 Top = Queue.top();
+					Queue.pop();
+					const int32_t v = Top.second;
+					if (Taken[v] || Top.first != static_cast<int32_t>(Near[v].size()))
+					{
+						continue;	// (an old entry)
+					}
+					const int32_t Left = N - static_cast<int32_t>(Order.size());
+					if (Top.first >= Left - 1 && Left > 1)
+					{
+						// (every point left touches every other: the rest is one full block, in any order)
+						std::vector<int32_t> Rest;
+						for (int32_t u = 0; u < N; ++u)
+						{
+							if (!Taken[u])
+							{
+								Rest.push_back(u);
+							}
+						}
+						for (size_t a = 0; a < Rest.size(); ++a)
+						{
+							Place[Rest[a]] = static_cast<int32_t>(Order.size());
+							Order.push_back(Rest[a]);
+							Under[Place[Rest[a]]].assign(Rest.begin() + a + 1, Rest.end());
+							Entries += static_cast<int64_t>(Rest.size() - a - 1);
+							Taken[Rest[a]] = 1;
+						}
+						break;
+					}
+					Taken[v] = 1;
+					Place[v] = static_cast<int32_t>(Order.size());
+					Order.push_back(v);
+					const std::vector<int32_t> Around = std::move(Near[v]);
+					Entries += static_cast<int64_t>(Around.size());
+					if (Entries > MostEntries)
+					{
+						return false;
+					}
+					// (its neighbours now touch each other)
+					for (const int32_t u : Around)
+					{
+						Merged.clear();
+						std::set_union(Near[u].begin(), Near[u].end(), Around.begin(), Around.end(), std::back_inserter(Merged));
+						Near[u].clear();
+						for (const int32_t w : Merged)
+						{
+							if (w != u && w != v)
+							{
+								Near[u].push_back(w);
+							}
+						}
+						Queue.push({ static_cast<int32_t>(Near[u].size()), u });
+					}
+					Under[Place[v]] = Around;
+				}
+				if (Entries > MostEntries)
+				{
+					return false;
+				}
+				ColumnStart.assign(N + 1, 0);
+				Rows.clear();
+				Rows.reserve(static_cast<size_t>(Entries));
+				for (int32_t j = 0; j < N; ++j)
+				{
+					std::vector<int32_t>& Column = Under[j];
+					for (int32_t& u : Column)
+					{
+						u = Place[u];
+					}
+					std::sort(Column.begin(), Column.end());
+					Rows.insert(Rows.end(), Column.begin(), Column.end());
+					ColumnStart[j + 1] = static_cast<int32_t>(Rows.size());
+					std::vector<int32_t>().swap(Column);
+				}
+				AcrossStart.assign(N + 1, 0);
+				for (const int32_t Row : Rows)
+				{
+					++AcrossStart[Row + 1];
+				}
+				for (int32_t j = 0; j < N; ++j)
+				{
+					AcrossStart[j + 1] += AcrossStart[j];
+				}
+				AcrossColumn.assign(Rows.size(), 0);
+				AcrossSlot.assign(Rows.size(), 0);
+				std::vector<int32_t> Next(AcrossStart.begin(), AcrossStart.end() - 1);
+				for (int32_t j = 0; j < N; ++j)
+				{
+					for (int32_t t = ColumnStart[j]; t < ColumnStart[j + 1]; ++t)
+					{
+						const int32_t At = Next[Rows[t]]++;
+						AcrossColumn[At] = j;
+						AcrossSlot[At] = t;
+					}
+				}
+				Values.assign(Rows.size(), 0.0);
+				D.assign(N, 1.0);
+				Work.assign(N, 0.0);
+				return true;
+			}
+
+			void Factor(const Sparse& M)
+			{
+				std::vector<double>& Y = Work;
+				for (int32_t j = 0; j < N; ++j)
+				{
+					const int32_t Point = Order[j];
+					for (int32_t i = M.RowStart[Point]; i < M.RowStart[Point + 1]; ++i)
+					{
+						const int32_t At = Place[M.Columns[i]];
+						if (At >= j)
+						{
+							Y[At] += M.Values[i];
+						}
+					}
+					for (int32_t a = AcrossStart[j]; a < AcrossStart[j + 1]; ++a)
+					{
+						const int32_t k = AcrossColumn[a], From = AcrossSlot[a], To = ColumnStart[k + 1];
+						const double F = Values[From] * D[k];
+						for (int32_t t = From; t < To; ++t)
+						{
+							Y[Rows[t]] -= F * Values[t];
+						}
+					}
+					D[j] = std::max(Y[j], 1.0e-12);
+					Y[j] = 0.0;
+					const double Under = 1.0 / D[j];
+					for (int32_t t = ColumnStart[j]; t < ColumnStart[j + 1]; ++t)
+					{
+						Values[t] = Y[Rows[t]] * Under;
+						Y[Rows[t]] = 0.0;
+					}
+				}
+			}
+
+			/** Out = the matrix's inverse times In (both in the points' own order) */
+			void Solve(const std::vector<double>& In, std::vector<double>& Out)
+			{
+				std::vector<double>& Y = Work;
+				for (int32_t j = 0; j < N; ++j)
+				{
+					Y[j] = In[Order[j]];
+				}
+				for (int32_t j = 0; j < N; ++j)
+				{
+					const double V = Y[j];
+					for (int32_t t = ColumnStart[j]; t < ColumnStart[j + 1]; ++t)
+					{
+						Y[Rows[t]] -= Values[t] * V;
+					}
+				}
+				for (int32_t j = N - 1; j >= 0; --j)
+				{
+					double V = Y[j] / D[j];
+					for (int32_t t = ColumnStart[j]; t < ColumnStart[j + 1]; ++t)
+					{
+						V -= Values[t] * Y[Rows[t]];
+					}
+					Y[j] = V;
+				}
+				for (int32_t j = 0; j < N; ++j)
+				{
+					Out[Order[j]] = Y[j];
+					Y[j] = 0.0;
+				}
+			}
+		};
+
+		/**
 		 *  Solves one stack: the heights nearest the targets (in the weights) with every rule's shortfall costing its weight.
 		 *  The rules short at the moment are the active set; with that set the problem is one linear system, solved by
 		 *  conjugate gradients preconditioned by each road's own band (its grade and curve rules link each point only to
@@ -376,6 +589,14 @@ namespace georoads
 				}
 			};
 			double Rho = InitialRho;
+			// (the heights of each round directly, from the whole matrix factorised: it changes only when Rho does. Conjugate
+			// gradients, as it was, when the factor would be too big to hold, or GEODRIVE_STACKCG=1 to compare the two)
+			Direct Whole;
+			const bool bDirect = !std::getenv("GEODRIVE_STACKCG") && Whole.Analyse(Matrix, 40000000);
+			if (bTrace)
+			{
+				S.Trace += bDirect ? Format(" [%d points, factor %.1fx the matrix]", N, static_cast<double>(Whole.Rows.size()) * 2.0 / std::max<size_t>(1, Matrix.Values.size())) : std::string(" [conjugate gradients]");
+			}
 			auto Assemble = [&]()
 			{
 				std::fill(Matrix.Values.begin(), Matrix.Values.end(), 0.0);
@@ -396,6 +617,11 @@ namespace georoads
 							}
 						}
 					}
+				}
+				if (bDirect)
+				{
+					Whole.Factor(Matrix);
+					return;
 				}
 				// the band of each road, factorised
 				for (int32_t j = 0; j < N; ++j)
@@ -454,34 +680,42 @@ namespace georoads
 						}
 					}
 				}
-				Matrix.Multiply(Xl, ADir);
-				for (int32_t j = 0; j < N; ++j)
+				if (bDirect)
 				{
-					R[j] = Rhs[j] - ADir[j];
+					Whole.Solve(Rhs, Xl);
+					++S.Iterations;
 				}
-				Precondition(R, Z);
-				Dir = Z;
-				double RZ = DotProduct(R, Z);
-				const double RhsNorm = std::max(std::sqrt(DotProduct(Rhs, Rhs)), 1.0);
-				double Residual = std::sqrt(DotProduct(R, R)) / RhsNorm;
-				for (int32_t Iteration = 0; Iteration < CgCap && Residual > CgTolerance; ++Iteration, ++S.Iterations)
+				else
 				{
-					Matrix.Multiply(Dir, ADir);
-					const double Alpha = RZ / std::max(DotProduct(Dir, ADir), 1.0e-300);
+					Matrix.Multiply(Xl, ADir);
 					for (int32_t j = 0; j < N; ++j)
 					{
-						Xl[j] += Alpha * Dir[j];
-						R[j] -= Alpha * ADir[j];
+						R[j] = Rhs[j] - ADir[j];
 					}
 					Precondition(R, Z);
-					const double NewRZ = DotProduct(R, Z);
-					const double Beta = NewRZ / std::max(RZ, 1.0e-300);
-					RZ = NewRZ;
-					for (int32_t j = 0; j < N; ++j)
+					Dir = Z;
+					double RZ = DotProduct(R, Z);
+					const double RhsNorm = std::max(std::sqrt(DotProduct(Rhs, Rhs)), 1.0);
+					double Residual = std::sqrt(DotProduct(R, R)) / RhsNorm;
+					for (int32_t Iteration = 0; Iteration < CgCap && Residual > CgTolerance; ++Iteration, ++S.Iterations)
 					{
-						Dir[j] = Z[j] + Beta * Dir[j];
+						Matrix.Multiply(Dir, ADir);
+						const double Alpha = RZ / std::max(DotProduct(Dir, ADir), 1.0e-300);
+						for (int32_t j = 0; j < N; ++j)
+						{
+							Xl[j] += Alpha * Dir[j];
+							R[j] -= Alpha * ADir[j];
+						}
+						Precondition(R, Z);
+						const double NewRZ = DotProduct(R, Z);
+						const double Beta = NewRZ / std::max(RZ, 1.0e-300);
+						RZ = NewRZ;
+						for (int32_t j = 0; j < N; ++j)
+						{
+							Dir[j] = Z[j] + Beta * Dir[j];
+						}
+						Residual = std::sqrt(DotProduct(R, R)) / RhsNorm;
 					}
-					Residual = std::sqrt(DotProduct(R, R)) / RhsNorm;
 				}
 
 				// the copies: each rule on its own, short at a price, against the pull to the heights (over-relaxed)

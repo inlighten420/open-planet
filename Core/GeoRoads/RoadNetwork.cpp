@@ -712,9 +712,32 @@ namespace georoads
 		/** Eases width changes between roads that carry on into each other (RoadEdge::Taper) */
 		void AddTapers(RoadGraph& Graph, const NetworkOptions& Options)
 		{
-			// where exactly two roads meet (one road carrying on, its tags changing) and their widths or shoulders differ,
-			// both ease to the middle over a taper: about 1 in 80 sideways per edge, as a lane gain or drop is laid out, 15-60 m
-			int32_t Tapers = 0;
+			// where exactly two roads meet (one road carrying on, its tags changing) and their widths or shoulders differ, the
+			// change is eased over a taper as long as a lane gained or dropped is laid out on a real road: by how far the edge
+			// moves sideways and how fast the road is (about 0.6 m for each metre sideways and km/h: 3.5 m at 60 km/h takes
+			// 130 m), 30 m at least, 200 at most.
+			// The taper lies where there is road for it. It was shared half and half between the two roads and each half cut to
+			// under half its own road's length, so a short piece of road at the change (the map cuts a road at every bridge and
+			// junction: 20 m pieces are common) squeezed its half into a few metres: a funnel, the lines of four lanes pinched
+			// into two inside a car's length. Now the short road takes what it has room for and the long one the rest, the two
+			// meeting at the width that share gives, so the taper keeps its length whichever side the short piece is on.
+			auto LengthOf = [](const RoadEdge& Edge)
+			{
+				double Length = 0.0;
+				for (size_t i = 0; i + 1 < Edge.Points.size(); ++i)
+				{
+					Length += Distance(Edge.Points[i], Edge.Points[i + 1]);
+				}
+				return Length;
+			};
+			struct Change
+			{
+				int32_t Node = -1;
+				float BLeft = 0.0f, BRight = 0.0f, Difference = 0.0f;
+				bool bSameWay = false;
+			};
+			std::vector<Change> Changes;
+			std::vector<uint8_t> Ends(Graph.Edges.size(), 0);	// (how many of each road's ends change width: they share its length)
 			for (int32_t NodeIndex = 0; NodeIndex < static_cast<int32_t>(Graph.Nodes.size()); ++NodeIndex)
 			{
 				const RoadNode& Node = Graph.Nodes[NodeIndex];
@@ -722,44 +745,66 @@ namespace georoads
 				{
 					continue;
 				}
-				RoadEdge& A = Graph.Edges[Node.Edges[0]];
-				RoadEdge& B = Graph.Edges[Node.Edges[1]];
+				const RoadEdge& A = Graph.Edges[Node.Edges[0]];
+				const RoadEdge& B = Graph.Edges[Node.Edges[1]];
 				const bool bAStarts = A.StartNode == NodeIndex, bBStarts = B.StartNode == NodeIndex;
 
 				// the shoulders seen going through the node from A into B: one road arriving and the other leaving keep their
 				// left and right; two arriving (or two leaving) swap them
-				const bool bSameWay = bAStarts != bBStarts;
-				const float BLeft = bSameWay ? B.ShoulderLeft : B.ShoulderRight;
-				const float BRight = bSameWay ? B.ShoulderRight : B.ShoulderLeft;
-				const float Difference = std::max({ std::abs(A.HalfWidth - B.HalfWidth), std::abs(A.ShoulderLeft - BLeft), std::abs(A.ShoulderRight - BRight) });
-				if (Difference < 5.0f)
+				Change C;
+				C.Node = NodeIndex;
+				C.bSameWay = bAStarts != bBStarts;
+				C.BLeft = C.bSameWay ? B.ShoulderLeft : B.ShoulderRight;
+				C.BRight = C.bSameWay ? B.ShoulderRight : B.ShoulderLeft;
+				C.Difference = std::max({ std::abs(A.HalfWidth - B.HalfWidth), std::abs(A.ShoulderLeft - C.BLeft), std::abs(A.ShoulderRight - C.BRight) });
+				if (C.Difference < 5.0f)
 				{
 					continue;
 				}
-
-				const float MidHalf = (A.HalfWidth + B.HalfWidth) * 0.5f;
-				const float MidLeft = (A.ShoulderLeft + BLeft) * 0.5f, MidRight = (A.ShoulderRight + BRight) * 0.5f;
-				const float Length = std::clamp(Difference * 40.0f, 1500.0f, 6000.0f);
-				auto Set = [&](RoadEdge& Edge, bool bAtStart, float Left, float Right)
+				++Ends[Node.Edges[0]];
+				++Ends[Node.Edges[1]];
+				Changes.push_back(C);
+			}
+			int32_t Tapers = 0, Short = 0;
+			for (const Change& C : Changes)
+			{
+				const RoadNode& Node = Graph.Nodes[C.Node];
+				RoadEdge& A = Graph.Edges[Node.Edges[0]];
+				RoadEdge& B = Graph.Edges[Node.Edges[1]];
+				const bool bAStarts = A.StartNode == C.Node, bBStarts = B.StartNode == C.Node;
+				const float Speed = std::max({ A.SpeedKmh, B.SpeedKmh, 40.0f });
+				const double Wanted = std::clamp(static_cast<double>(C.Difference) * Speed * 0.62, 3000.0, 20000.0);
+				// (a road changing width at both its ends gives each under half its length; at one end, nearly all of it)
+				const double RoomA = LengthOf(A) * (Ends[Node.Edges[0]] >= 2 ? 0.45 : 0.9);
+				const double RoomB = LengthOf(B) * (Ends[Node.Edges[1]] >= 2 ? 0.45 : 0.9);
+				double OnA = std::min(Wanted * 0.5, RoomA), OnB = std::min(Wanted * 0.5, RoomB);
+				OnA = std::min(Wanted - OnB, RoomA);
+				OnB = std::min(Wanted - OnA, RoomB);
+				if (OnA + OnB < 100.0)
 				{
-					double EdgeLength = 0.0;
-					for (size_t i = 0; i + 1 < Edge.Points.size(); ++i)
-					{
-						EdgeLength += Distance(Edge.Points[i], Edge.Points[i + 1]);
-					}
+					continue;	// (no road to ease it over)
+				}
+				Short += OnA + OnB < Wanted * 0.8 ? 1 : 0;
+				// the width where they meet: as far along the change as A's share of the taper
+				const float Share = static_cast<float>(OnA / (OnA + OnB));
+				const float MeetHalf = A.HalfWidth + (B.HalfWidth - A.HalfWidth) * Share;
+				const float MeetLeft = A.ShoulderLeft + (C.BLeft - A.ShoulderLeft) * Share;
+				const float MeetRight = A.ShoulderRight + (C.BRight - A.ShoulderRight) * Share;
+				auto Set = [&](RoadEdge& Edge, bool bAtStart, float Left, float Right, double Length)
+				{
 					RoadEdge::Taper& Taper = bAtStart ? Edge.StartTaper : Edge.EndTaper;
-					Taper.HalfWidth = MidHalf - Edge.HalfWidth;
+					Taper.HalfWidth = MeetHalf - Edge.HalfWidth;
 					Taper.ShoulderLeft = Left - Edge.ShoulderLeft;
 					Taper.ShoulderRight = Right - Edge.ShoulderRight;
-					Taper.Length = static_cast<float>(std::min(static_cast<double>(Length), EdgeLength * 0.45));
+					Taper.Length = static_cast<float>(std::max(Length, 1.0));
 				};
-				Set(A, bAStarts, MidLeft, MidRight);
-				Set(B, bBStarts, bSameWay ? MidLeft : MidRight, bSameWay ? MidRight : MidLeft);
+				Set(A, bAStarts, MeetLeft, MeetRight, OnA);
+				Set(B, bBStarts, C.bSameWay ? MeetLeft : MeetRight, C.bSameWay ? MeetRight : MeetLeft, OnB);
 				++Tapers;
 			}
 			if (Options.Log)
 			{
-				Options.Log(Format("[Roads] %d places where a road changes width eased into a taper", Tapers));
+				Options.Log(Format("[Roads] %d places where a road changes width eased into a taper (its length by the road's speed; %d with too little road for a full one)", Tapers, Short));
 			}
 		}
 	}
@@ -991,7 +1036,7 @@ namespace georoads
 		// template where it fits one, else as mapped. The heights come after, up and down only: Terrain)
 		const DualRoads Dual = FindCarriageways(Out, Options.Land, Options.Country.bDriveLeft);
 		TagPlaces(Out, Dual, Options.Log);
-		LayRoads(Out, Dual, Options.Country.bDriveLeft, Options.bAlign, Options.ParallelFor, Options.Log);
+		LayRoads(Out, Dual, Options.Country.bDriveLeft, Options.bAlign, Options.ParallelFor, Options.Log, Options.LaidStreets);
 		if (Options.bTapers)
 		{
 			AddTapers(Out, Options);

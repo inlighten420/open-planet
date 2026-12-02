@@ -64,6 +64,9 @@ namespace georoads
 		bool bAlign = false;
 		ParallelForFn ParallelFor;
 
+		/** Where the laid streets are kept between loads (RoadAlign.h): laying them is the road network's slowest step */
+		WorkStore LaidStreets;
+
 		LogFn Log;
 	};
 

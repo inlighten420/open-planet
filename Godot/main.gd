@@ -262,6 +262,8 @@ func _ready() -> void:
 		place_given = place_given or arg.begins_with("--lat=") or arg.begins_with("--lon=")
 		if arg == "--menu":
 			front_menu = true
+		elif arg.begins_with("--pixel="):
+			PixelLook.forced = int(arg.substr(8))	# (the picture style whatever the setting says: pixel_look.gd)
 		elif arg.begins_with("--menutest="):
 			menu_test = arg.substr(11)
 			front_menu = true
@@ -541,6 +543,8 @@ func _ready() -> void:
 		world = ClassDB.instantiate("GeodriveWorld")
 		add_child(world)
 		world.cache_dir = GameSettings.cache_dir()
+		if "road_store_limit_gb" in world:	# (an older build of the library has no such limit)
+			world.road_store_limit_gb = settings.road_store_gb
 		world.origin_shifted.connect(_on_origin_shifted)
 		world.robot_place_car.connect(_robot_place_car)
 		world.robot_screenshot.connect(_robot_screenshot)
@@ -891,15 +895,34 @@ func _remember_spot() -> void:
 	UnrealSettings.save_last_spot(_area_name(), at[0], at[1])
 
 
+# M: the map, one map: opened on where you are, the world itself in a round window around you, the drawn map round that;
+# out and out to the country and the world, a place searched for or clicked to go to (world_map.gd)
+func _toggle_map() -> void:
+	if world == null or not world.is_ready() or car == null:
+		return
+	if camera.map:
+		camera.toggle_map()
+	world_map.open_metres = 2500.0
+	open_world_map()
+
+
 func open_world_map() -> void:
 	world_map.has_car = car != null
 	if car:
-		var here: PackedFloat64Array = world.to_lat_lon(car.global_position)
+		var body: Node3D = walker if walker else car	# (where you stand, on foot)
+		var here: PackedFloat64Array = world.to_lat_lon(body.global_position)
 		world_map.car_lat = here[0]
 		world_map.car_lon = here[1]
 	world_map.area_boxes = world.get_built_boxes() if world and world.is_ready() else []	# (the built pieces, outlined)
 	world_map.booths = hunt.booths() if hunt else []	# (the games' ticket booths)
 	world_map.pause_game = car != null and not net.is_online()	# (online the game goes on, as with the menu)
+	# (the world itself in the map's round window, when there is one built round you)
+	var live: bool = car != null and world.is_ready() and world.has_method("from_lat_lon")
+	world_map.live_camera = camera if live else null
+	world_map.live_world = world if live else null
+	world_map.live_radius = clampf(settings.detail_metres() * 0.5, 1500.0, 4000.0)
+	if live:
+		hud.set_shown(false)	# (it would show through the window)
 	world_map.open()
 
 
@@ -913,6 +936,7 @@ func _travel_from_map(lat: float, lon: float, place_name: String) -> void:
 
 
 func _world_map_closed() -> void:
+	hud.set_shown(settings.hud_shown)
 	if car == null and waiting == "":
 		menu.open("main")
 	else:
@@ -952,6 +976,7 @@ func _in_uk() -> bool:
 # Settings > Game > Something wrong?: the world round you built again from scratch, where you are (after flying fast for
 # long, when the ground ahead lags behind, or anything looks wrong that a fresh build might put right)
 func reload_world_here() -> void:
+	PixelLook.reload()	# (your own pixel textures, read again from the folder beside the game)
 	if world == null or not world.is_ready() or waiting != "":
 		return
 	var eye: Node3D = walker if walker else (car if car and not camera.free else get_viewport().get_camera_3d())
@@ -1052,6 +1077,8 @@ func _apply_settings(window_too: bool = true) -> void:
 		world.scan_roads = settings.scan_roads or scan_override
 		world.set_truth(truth_test)
 		world.set_aligned_roads(aligned_roads)
+		if "road_store_limit_gb" in world:	# (an older build of the library has no such limit)
+			world.road_store_limit_gb = settings.road_store_gb
 	if car:
 		car.abs_level = settings.abs_level
 		car.tc_level = settings.tc_level
@@ -1360,9 +1387,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP:
 			camera.zoom_map(-1)
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			if camera.map_height >= 24000.0 and world:
-				# scrolled out as far as the area goes: on to the world map (every town you have), as in the Unreal game
+			if camera.map_height >= camera.MAP_MAX - 1.0 and world:
+				# scrolled out as far as the area goes: on to the world map at the same scale, over the same spot (one map to
+				# the player: where you are, then out and out to the country and the world, a place searched for or clicked)
+				var metres: float = 2.0 * camera.map_height * tan(deg_to_rad(camera.MAP_FOV * 0.5))
 				camera.toggle_map()
+				world_map.open_metres = metres
 				open_world_map()
 			else:
 				camera.zoom_map(1)
@@ -1474,13 +1504,13 @@ func _do(actions: Array, key: int = 0) -> void:
 		return
 	if aviation and aviation.flying:
 		if actions.has("map"):
-			camera.toggle_map()
+			_toggle_map()
 		else:
 			aviation.act(actions)
 		return
 	if walker:
 		if actions.has("map"):
-			camera.toggle_map()
+			_toggle_map()
 		elif actions.has("build") and builder:
 			builder.toggle()
 		elif actions.has("use") and hunt and not hunt.kiosk_near(walker.global_position).is_empty():
@@ -1504,7 +1534,7 @@ func _do(actions: Array, key: int = 0) -> void:
 		UnrealSettings.set_value("Geodrive", "CameraView", camera.view)
 		hud.set_status(camera.view_name() + " view", 1.5)
 	if actions.has("map"):
-		camera.toggle_map()
+		_toggle_map()
 	if actions.has("recover"):
 		rec("recover (R): driving, so back_on_road()")
 		back_on_road()	# (the nearest road, facing the way you face)
@@ -3639,12 +3669,21 @@ func teleport(lat: float, lon: float, place_name: String) -> void:
 
 
 func _save_spot(spot_name: String) -> void:
-	if world == null or car == null:
+	var body: Node3D = walker if walker else car	# (where you stand, on foot; else the car)
+	if world == null or body == null:
 		return
-	var here: PackedFloat64Array = world.to_lat_lon(car.global_position)
+	if spot_name == "":
+		# (the pause page's one press: named after the place, numbered when there's one of that name already)
+		spot_name = _area_name()
+		var taken := 0
+		for spot in UnrealSettings.spots():
+			taken += 1 if str(spot["name"]).begins_with(spot_name) else 0
+		if taken > 0:
+			spot_name = "%s %d" % [spot_name, taken + 1]
+	var here: PackedFloat64Array = world.to_lat_lon(body.global_position)
 	UnrealSettings.save_spot(spot_name, here[0], here[1], menu.areas)
 	menu.spots = UnrealSettings.spots()
-	hud.set_status("Spot saved", 2.0)
+	hud.set_status("Spot saved: " + spot_name, 2.0)
 
 
 # B: the hardest jolt of the last 5 s, a picture and a line in Saved/RoadReports/spots.txt (as the Unreal game does)
@@ -4494,9 +4533,26 @@ func _run_menu_test() -> void:
 	await shot.call("car_changed")
 	_choose_car(body)
 	await wait.call(1.0)
+	# M: the one map, opened on where you are (the world in its round window), then out to the town, the country
+	_toggle_map()
+	await wait.call(2.5)
+	await shot.call("map_here")
+	for scale in [0.35, 0.08, 0.004]:
+		world_map.pixels_per_degree *= scale
+		world_map._changed()
+		await wait.call(2.0)
+		await shot.call("map_out_%s" % str(scale).replace(".", "_"))
+	world_map.close()
+	await wait.call(0.5)
 	open_menu()
 	await wait.call(0.5)
 	await shot.call("menu_main")
+	for child in menu._content.get_children():
+		var button: Button = menu._first_button(child)
+		if button and button.has_meta("name_label") and (button.get_meta("name_label") as Label).text == "Save this spot":
+			button.pressed.emit()
+	await wait.call(0.5)
+	await shot.call("menu_main_saved")
 	menu.show_page("go")
 	await wait.call(0.5)
 	await shot.call("menu_go_driving")
@@ -4930,6 +4986,29 @@ func quit_game() -> void:
 	if net and net.is_online():
 		net.leave()
 	_remember_spot()	# (where you were, for Continue: kept every 15 s, and now; settings and keys are saved as they change)
+	OS.kill(OS.get_process_id())
+
+
+# Back to the start screen (the pause page's Exit to main menu): where you are is kept for Continue, then the game starts
+# itself again and this one ends: the start screen in a second or two, with nothing of the world left behind it
+func exit_to_menu() -> void:
+	if testing:
+		return
+	if rec_on:
+		toggle_recording()
+	if region_fetch:
+		region_fetch._kill_download()
+	if net and net.is_online():
+		net.leave()
+	_remember_spot()
+	var args := PackedStringArray()
+	for arg in OS.get_cmdline_args():
+		if arg == "--" or arg == "++":
+			break	# (what came after asked for a place or a test: the start screen asks for neither)
+		args.append(arg)
+	if OS.create_process(OS.get_executable_path(), args) < 0:
+		hud.set_status("Couldn't go back to the main menu", 4.0)
+		return
 	OS.kill(OS.get_process_id())
 
 

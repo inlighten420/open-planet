@@ -18,19 +18,28 @@ static var materials := {}
 static func make() -> Dictionary:
 	if not materials.is_empty():
 		return materials
-	var shader: Shader = load("res://road.gdshader")
 	for kind in SURFACES:
 		var material := ShaderMaterial.new()
-		material.shader = shader
-		var colour: Texture2D = load(FOLDER + kind + "_color.jpg")
 		material.set_shader_parameter("base_colour", SURFACES[kind][0])
-		material.set_shader_parameter("detail_color", colour)
-		material.set_shader_parameter("detail_normal", load(FOLDER + kind + "_normal.jpg"))
-		material.set_shader_parameter("detail_mean", GroundLook.mean_colour(colour))
 		material.set_shader_parameter("detail_size", SURFACES[kind][1])
 		material.set_shader_parameter("roughness", SURFACES[kind][2])
 		materials[kind] = material
+	refresh()
 	return materials
+
+
+# The shader and the textures, as the picture style has them (pixel_look.gd): set again when the style changes
+static func refresh() -> void:
+	if materials.is_empty():
+		return
+	var shader: Shader = PixelLook.shader("res://road.gdshader")
+	for kind in materials:
+		var material: ShaderMaterial = materials[kind]
+		var colour: Texture2D = PixelLook.colour("roads", kind)
+		material.shader = shader
+		material.set_shader_parameter("detail_color", colour)
+		material.set_shader_parameter("detail_normal", PixelLook.normal("roads", kind))
+		material.set_shader_parameter("detail_mean", GroundLook.mean_colour(colour))
 
 
 static func apply(level: int) -> void:

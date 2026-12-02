@@ -38,6 +38,9 @@ namespace godot
 		/** Where the game keeps its downloads (regions/, terrain/, heights/): %LOCALAPPDATA%/Geodrive/Cache */
 		void set_cache_dir(const String& Dir);
 		String get_cache_dir() const;
+		/** How much disk the solved roads and their surfaces may take (GB; the places not visited for longest are cleared first) */
+		void set_road_store_limit_gb(double GB);
+		double get_road_store_limit_gb() const;
 
 		/** A piece's size (km); 0 = by the memory there is, as the Unreal game picks it */
 		void set_piece_km(double Km);

@@ -20,6 +20,7 @@ const WINDOW_NAMES := ["Fullscreen", "Borderless", "Windowed"]
 const RESOLUTIONS := [Vector2i(1280, 720), Vector2i(1600, 900), Vector2i(1920, 1080), Vector2i(2560, 1440), Vector2i(3840, 2160)]
 const FRAME_LIMITS := [0, 30, 60, 90, 120, 144, 165, 240]
 const WORLD_SIZES := [0, 8, 12, 16, 20, 24]
+const ROAD_STORE_GB := [2, 4, 8, 16, 32, 64]	# disk the visited places' solved roads and road surfaces may take
 const DETAIL_KM := [3, 5, 7, 10]	# how far roads, buildings and the detailed ground are built
 const BUILDING_TENTHS := [5, 10, 20, 30, 50, 0]	# (0, all to 7 km, is the far end)
 const CAR_ORDER := [4, 3, 1, 2]
@@ -38,6 +39,7 @@ var steer_speed := 5	# 1-10
 var cockpit_fov := 80
 var body_height := 194	# cm: the player's own height (walking, and the driver's eyes in the cockpit); 6' 4", the player's own
 var world_size := 0	# km; 0 = by the memory there is
+var road_store_gb := 8	# GB of visited places kept on disk (Cache/roads); the longest unvisited cleared first
 var traffic_cars := 0	# 0-150, a third of them parked
 var building_tenths := 0	# tenths of a km; 0 = all (7 km)
 var detail_km := 7	# km: how far roads, buildings and the detailed ground are built (the Unreal game's too)
@@ -65,6 +67,7 @@ var road_lines := false	# the roads' centrelines drawn (debug)
 var scan_roads := false	# scan every road of each piece built (debug)
 var preset := 2
 var render_scale := 100
+var pixel_style := 2	# the picture style: 0 normal, 1-3 the pixel look, finer to chunkier (pixel_look.gd)
 var anti_aliasing := 3
 var shadows := 2
 var lighting := 2	# the sun's haze, contact shadows, glow (lighting.gd)
@@ -119,7 +122,9 @@ func load_all() -> void:
 			if sound_levels.has(key):
 				sound_levels[key] = clampf(float(part.get_slice(",", 1).replace(")", "").strip_edges()), 0.0, 2.0)
 	preset = clampi(_int(g, "Preset", preset), 0, PRESETS.size() - 1)
+	road_store_gb = clampi(_int(g, "RoadStoreGB", road_store_gb), ROAD_STORE_GB[0], ROAD_STORE_GB[-1])
 	render_scale = clampi(_int(g, "RenderScale", render_scale), 50, 100)
+	pixel_style = clampi(_int(g, "PixelStyle", pixel_style), 0, PixelLook.NAMES.size() - 1)
 	anti_aliasing = clampi(_int(g, "AntiAliasing", anti_aliasing), 0, 3)
 	shadows = clampi(_int(g, "Shadows", shadows), 0, 3)
 	lighting = clampi(_int(g, "Lighting", [0, 1, 2, 3][preset]), 0, 3)	# (not saved yet: as the preset has it)
@@ -164,6 +169,29 @@ static func cache_dir() -> String:
 
 
 static var _cache_dir := ""
+
+
+static var _store_used := 0.0
+static var _store_checked := -100000
+
+
+## How much disk the visited places kept in Cache/roads take now (GB; looked up at most every two seconds)
+static func road_store_used_gb() -> float:
+	if Time.get_ticks_msec() - _store_checked < 2000:
+		return _store_used
+	_store_checked = Time.get_ticks_msec()
+	_store_used = 0.0
+	var folder := cache_dir().path_join("roads")
+	var dir := DirAccess.open(folder)
+	if dir == null:
+		return 0.0
+	var bytes := 0.0
+	for name in dir.get_files():
+		var file := FileAccess.open(folder.path_join(name), FileAccess.READ)
+		if file:
+			bytes += file.get_length()
+	_store_used = bytes / (1024.0 * 1024.0 * 1024.0)
+	return _store_used
 
 const DATA_MEMORY := "user://data_folder.txt"	# (where the maps were last found: they outlive an update's new folder)
 
@@ -382,6 +410,8 @@ func is_preset() -> bool:
 func apply_graphics(viewport: Viewport, sun: DirectionalLight3D, window_too: bool) -> void:
 	viewport.scaling_3d_scale = render_scale / 100.0
 	viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR if render_scale < 100 else Viewport.SCALING_3D_MODE_BILINEAR
+	if viewport is Window:
+		PixelLook.apply(viewport, pixel_style)	# (the pixel look draws the world smaller still, its own way)
 	viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA if anti_aliasing == 1 else Viewport.SCREEN_SPACE_AA_DISABLED
 	viewport.msaa_3d = [Viewport.MSAA_DISABLED, Viewport.MSAA_DISABLED, Viewport.MSAA_2X, Viewport.MSAA_4X][anti_aliasing]
 	if sun:

@@ -39,6 +39,12 @@ if (Test-Path $OldData) {
         Move-Item $OldData $KeepData
     }
 }
+# (and the pixel textures a player has redrawn beside the game: theirs are put back over the fresh copies)
+$KeepPixel = ''
+if (Test-Path (Join-Path $Out 'textures_pixel')) {
+    $KeepPixel = Join-Path (Split-Path $Out) ('keep_pixel_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    Move-Item (Join-Path $Out 'textures_pixel') $KeepPixel
+}
 Remove-Item $Out -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $Out | Out-Null
 if (-not (Test-Path (Join-Path $Project '.godot'))) {
@@ -148,6 +154,19 @@ foreach ($Name in 'worldmap.bin', 'worldmap_places.json') {
 
 # 3. the tool that makes more of the world (geotile region <country>: into this data folder, beside it)
 Copy-Item (Join-Path $PSScriptRoot 'geotile/bin/geotile.exe') $Out
+# (the pixel look's textures as plain PNGs beside the game: players redraw them in a pixel editor, F5 shows them)
+$Pixel = Join-Path $Project 'textures_pixel'
+if (Test-Path $Pixel) {
+    Get-ChildItem $Pixel -Recurse -Filter *.png | ForEach-Object {
+        $To = Join-Path (Join-Path $Out 'textures_pixel') $_.Directory.Name
+        New-Item -ItemType Directory -Force $To | Out-Null
+        Copy-Item $_.FullName $To
+    }
+}
+if ($KeepPixel -ne '') {
+    Copy-Item (Join-Path $KeepPixel '*') (Join-Path $Out 'textures_pixel') -Recurse -Force
+    Remove-Item $KeepPixel -Recurse -Force
+}
 @'
 MORE OF THE WORLD
 

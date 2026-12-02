@@ -7,13 +7,51 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <thread>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <dlfcn.h>
 #endif
+
+std::string LibraryBuildMark()
+{
+	std::filesystem::path Library;
+#ifdef _WIN32
+	HMODULE Module = nullptr;
+	wchar_t Path[1024];
+	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&LibraryBuildMark), &Module))
+	{
+		const DWORD Length = GetModuleFileNameW(Module, Path, 1024);
+		if (Length > 0 && Length < 1024)
+		{
+			Library = std::filesystem::path(std::wstring(Path, Length));
+		}
+	}
+#else
+	Dl_info Info{};
+	if (dladdr(reinterpret_cast<const void*>(&LibraryBuildMark), &Info) && Info.dli_fname)
+	{
+		Library = std::filesystem::path(Info.dli_fname);
+	}
+#endif
+	std::error_code Failed;
+	const auto Size = std::filesystem::file_size(Library, Failed);
+	if (Library.empty() || Failed)
+	{
+		return std::string();
+	}
+	const auto Written = std::filesystem::last_write_time(Library, Failed);
+	if (Failed)
+	{
+		return std::string();
+	}
+	return std::to_string(Size) + ":" + std::to_string(Written.time_since_epoch().count());
+}
 
 double ProcessMemoryBytes()
 {

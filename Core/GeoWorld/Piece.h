@@ -168,6 +168,11 @@ namespace geoworld
 		std::function<void(const std::string& Key, const std::vector<uint8_t>& Bytes)> WriteRoadSolve;
 		double StoredSolveSeconds = 60.0;
 
+		/** Which build of the game this is (the host's: its library file's size and date). With it, and the two functions above,
+		 *  the road surfaces and lines are kept too (GeoMesh/RoadMeshStore.h) and read back on the next load of the same roads.
+		 *  Left empty they are built every load */
+		std::string CodeMark;
+
 		georoads::ParallelForFn ParallelFor;
 		georoads::LogFn Log;
 

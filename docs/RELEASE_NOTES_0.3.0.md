@@ -1,7 +1,12 @@
 # Open-Planet 0.3.0 (early)
 
-The real world to drive, walk, fly and build in, made from open map data. This one is all about the roads: the way the
+The real world to drive, walk, fly and build in, made from open map data. This is the big road update: the way the
 game builds roads, junctions and tunnels has been rebuilt from the ground up.
+
+**A note from me.** It's been a while since the last update, as I've been busy with work. The main job this time was
+solving how the roads are generated, including tunnels and underground roads. We split the hard parts up (roads,
+junctions, bends, tunnels) and worked on each one by itself: whenever something was a challenge, we isolated it and
+fixed it on its own. That has really helped.
 
 **Windows.** Unzip anywhere and run Open-Planet.exe: nothing to install. Windows may warn that it's an unknown app:
 click More info, then Run anyway.

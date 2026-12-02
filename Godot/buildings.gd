@@ -14,14 +14,21 @@ static func make() -> ShaderMaterial:
 	if material:
 		return material
 	material = ShaderMaterial.new()
-	material.shader = load("res://building.gdshader")
+	refresh()
+	return material
+
+
+# The shader and the textures, as the picture style has them (pixel_look.gd): set again when the style changes
+static func refresh() -> void:
+	if material == null:
+		return
+	material.shader = PixelLook.shader("res://building.gdshader")
 	for kind in KINDS:
-		var colour: Texture2D = load(FOLDER + kind + "_color.jpg")
+		var colour: Texture2D = PixelLook.colour("buildings", kind)
 		material.set_shader_parameter(kind + "_color", colour)
-		material.set_shader_parameter(kind + "_normal", load(FOLDER + kind + "_normal.jpg"))
+		material.set_shader_parameter(kind + "_normal", PixelLook.normal("buildings", kind))
 		if kind in ["plaster", "concrete", "roof"]:
 			material.set_shader_parameter(kind + "_mean", GroundLook.mean_colour(colour))
-	return material
 
 
 static func apply(level: int) -> void:

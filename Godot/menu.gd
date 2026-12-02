@@ -1,6 +1,6 @@
 # The menu, as in the Unreal game: a panel on the left with one page at a time. Before anything is loaded it's the
 # start screen (the loading screen's night sky and turning Earth): Continue, Play somewhere new, Play with friends.
-# While driving (Esc or Tab) it shades the paused world: Resume, Teleport, Car, Drive somewhere else, Settings, Quit.
+# While playing (Esc) it shades the paused world: Resume, Save this spot, Settings, Exit to main menu, Quit to desktop.
 # Esc or Tab in it goes back a page, or closes it from the main page once there's somewhere to drive.
 class_name GameMenu
 extends CanvasLayer
@@ -285,11 +285,13 @@ func _button(label: String, action: Callable, detail: String = "", enabled: bool
 	var name_label := _text(label, font_size, Color(0.95, 0.95, 0.95) if enabled else Color(0.5, 0.5, 0.5), true)
 	name_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	lines.add_child(name_label)
+	button.set_meta("name_label", name_label)
 	if detail != "":
 		var detail_label := _text(detail, 13, Color(0.75, 0.75, 0.75), false)
 		detail_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		detail_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		lines.add_child(detail_label)
+		button.set_meta("detail_label", detail_label)
 	inside.add_child(lines)
 	holder.add_child(inside)
 	_content.add_child(holder)
@@ -367,10 +369,40 @@ func _main_page() -> void:
 	if not has_area:
 		_start_page()
 		return
+	# The pause page, as every game has it (what people already know: Jakob's law), few choices (Hick's law), the one used
+	# most first and biggest, leaving last (serial position). Nothing here can lose anything: where you are is kept by
+	# itself, so leaving asks no "are you sure?"
 	_subtitle.text = area_name
-	_button("Resume", close, "Tab: your phone (the map, your cars, games, building, friends)", true, 30)
+	_button("Resume", close, "", true, 30)
+	var held := [null]	# (the button, for its own press to change it)
+	held[0] = _button("Save this spot", func():
+		var save: Button = held[0]
+		save_spot_requested.emit("")
+		save.disabled = true
+		var saved_name: String = spots[-1]["name"] if not spots.is_empty() else "this spot"
+		(save.get_meta("name_label") as Label).text = "Saved: " + saved_name
+		(save.get_meta("detail_label") as Label).text = "Go back to it from your phone's map (Tab)"
+		_focus_next(save),
+		"Keep this place to come back to")
 	_button("Settings", show_page.bind("settings"), "Picture, controls and wheel, sound, game")
-	_button("Quit", func(): game.quit_game() if game else get_tree().quit())
+	_button("Exit to main menu", func(): game.exit_to_menu() if game else get_tree().quit(), "Where you are is remembered: Continue brings you back here")
+	_button("Quit to desktop", func(): game.quit_game() if game else get_tree().quit())
+	var gap := Control.new()
+	gap.custom_minimum_size = Vector2(0, 18)
+	_content.add_child(gap)
+	_note("Tab: your phone (map, cars, games, building, friends)      M: the map")
+
+
+# The keys and gamepad move on from a button that has just switched itself off
+func _focus_next(from: Button) -> void:
+	var found := false
+	for child in _content.get_children():
+		var button := _first_button(child)
+		if button == from:
+			found = true
+		elif found and button and not button.disabled:
+			button.grab_focus.call_deferred()
+			return
 
 
 # The start screen: the one big thing is going back to where you were; then somewhere new (the globe: click a spot),
@@ -400,7 +432,7 @@ func _start_page() -> void:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 8)
 	_content.add_child(row)
-	for entry in [["Settings", show_page.bind("settings")], ["Report a problem", show_page.bind("report")], ["Quit", func(): game.quit_game() if game else get_tree().quit()]]:
+	for entry in [["Settings", show_page.bind("settings")], ["Report a problem", show_page.bind("report")], ["Quit to desktop", func(): game.quit_game() if game else get_tree().quit()]]:
 		var small := Button.new()
 		small.text = "   %s   " % entry[0]
 		small.add_theme_font_size_override("font_size", 17)
@@ -681,6 +713,11 @@ func _graphics_settings() -> void:
 		("Chose: " + s.detected) if s.detected != "" else "By your graphics card: the preset that keeps it smooth")
 	_note("Low suits integrated graphics (laptops), Medium a GTX 1060-class card, High and Ultra newer cards. Changing the preset resets the settings below to its own.")
 	_heading("Picture")
+	_stepper("Picture style", func(d: int):
+		s.pixel_style = clampi(s.pixel_style + d, 0, PixelLook.NAMES.size() - 1)
+		s.save_godot("PixelStyle", s.pixel_style),
+		func(): return PixelLook.NAMES[s.pixel_style])
+	_note("Pixel: the real world drawn in big, clean pixels, with pixel textures. It is also the lightest on the graphics card. Normal: smooth, with photo textures (Render resolution below applies to it).")
 	_stepper("Render resolution", func(d: int):
 		s.render_scale = clampi(s.render_scale + d * 5, 50, 100)
 		s.save_godot("RenderScale", s.render_scale),
@@ -740,6 +777,12 @@ func _graphics_settings() -> void:
 				return "%d x %d km" % [s.world_size, s.world_size]
 			return "Auto (%d km)" % s.auto_world_km())
 	_note("How much world is built at once, ahead of you in the background (busy cities build smaller pieces by themselves). Bigger needs more memory and builds less often. Auto picks by your PC's memory. Takes effect with the next area.")
+	_stepper("Visited places kept on disk", func(d: int):
+		var index := maxi(GameSettings.ROAD_STORE_GB.find(s.road_store_gb), 0)
+		s.road_store_gb = GameSettings.ROAD_STORE_GB[clampi(index + d, 0, GameSettings.ROAD_STORE_GB.size() - 1)]
+		s.save_godot("RoadStoreGB", s.road_store_gb),
+		func(): return "Up to %d GB (%.1f GB used)" % [s.road_store_gb, GameSettings.road_store_used_gb()])
+	_note("The first visit to a place works out its roads; the game keeps that work so coming back loads much faster. A city is 100 to 200 MB. Over the limit, the places you haven't visited for longest are cleared first; they are simply worked out again if you go back.")
 	_heading("Screen")
 	_stepper("Window", func(d: int):
 		s.window_mode = _cycle(s.window_mode, d, 3)

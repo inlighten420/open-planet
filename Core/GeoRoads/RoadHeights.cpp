@@ -8,6 +8,7 @@
 #include "RoadStacks.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <chrono>
 #include <cmath>
@@ -1068,9 +1069,11 @@ namespace georoads
 			D.assign(NumUnknowns, 0.0);
 			L1.assign(NumUnknowns, 0.0);
 			L2.assign(NumUnknowns, 0.0);
+			std::atomic<int32_t> PointByPoint{ 0 };
 			ParallelFor(NumStreets, [&](int32_t StreetIndex)
 			{
 				const std::vector<int32_t>& S = Streets[StreetIndex];
+				bool bBroken = false;
 				for (int32_t k = 0; k < static_cast<int32_t>(S.size()); ++k)
 				{
 					const int32_t I = S[k];
@@ -1083,9 +1086,31 @@ namespace georoads
 						L1[I] = (Matrix.At(I, S[k - 1]) - (k >= 2 ? L2[I] * L1[S[k - 1]] * D[S[k - 2]] : 0.0)) / D[S[k - 1]];
 					}
 					D[I] = Matrix.At(I, I) - (k >= 1 ? L1[I] * L1[I] * D[S[k - 1]] : 0.0) - (k >= 2 ? L2[I] * L2[I] * D[S[k - 2]] : 0.0);
-					D[I] = std::max(D[I], 1.0e-9);
+					// (a street whose points are tied to more than their two neighbours either side is not the banded system this
+					// takes it for: its pivot can come out next to nothing or below, and held up at 1e-9 the numbers after it ran
+					// away to not-a-number, which the sums then spread to every height in the area: Cape Town, flying east. Such a
+					// street is settled point by point instead, as every street was before; the iterations do the rest)
+					if (!(D[I] > 1.0e-6 * Matrix.At(I, I)) || !std::isfinite(D[I]))
+					{
+						bBroken = true;
+						break;
+					}
+				}
+				if (bBroken)
+				{
+					for (const int32_t I : S)
+					{
+						L1[I] = 0.0;
+						L2[I] = 0.0;
+						D[I] = std::max(Matrix.At(I, I), 1.0e-9);
+					}
+					++PointByPoint;
 				}
 			});
+			if (PointByPoint > 0)
+			{
+				Log(Format("[Heights]   %d of %d streets settled point by point (not one line: tied to more than their neighbours along it)", PointByPoint.load(), NumStreets));
+			}
 
 			auto Precondition = [&](const std::vector<double>& In, std::vector<double>& Result)
 			{
@@ -1652,9 +1677,10 @@ namespace georoads
 	const char* BuildStampRoadDesign();
 	const char* BuildStampTerrain();
 	const char* BuildStampRoadAlign();
+	const char* BuildStampRoadDualEnds();
 
 	std::string RoadsBuildStamp()
 	{
-		return std::string(__DATE__ " " __TIME__) + "|" + BuildStampRoadStacks() + "|" + BuildStampRoadNetwork() + "|" + BuildStampRoadPlaces() + "|" + BuildStampRoadCarriageways() + "|" + BuildStampRoadRamps() + "|" + BuildStampRoadDesign() + "|" + BuildStampTerrain() + "|" + BuildStampRoadAlign();
+		return std::string(__DATE__ " " __TIME__) + "|" + BuildStampRoadStacks() + "|" + BuildStampRoadNetwork() + "|" + BuildStampRoadPlaces() + "|" + BuildStampRoadCarriageways() + "|" + BuildStampRoadRamps() + "|" + BuildStampRoadDesign() + "|" + BuildStampTerrain() + "|" + BuildStampRoadAlign() + "|" + BuildStampRoadDualEnds();
 	}
 }

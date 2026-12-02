@@ -4,8 +4,10 @@
 #include "RoadDesign.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <map>
 #include <string>
@@ -14,6 +16,8 @@
 
 namespace georoads
 {
+	const char* BuildStampRoadAlign();
+
 	namespace
 	{
 		constexpr double Pi = 3.14159265358979;
@@ -329,7 +333,7 @@ namespace georoads
 		struct Band
 		{
 			int32_t N = 0, B = 0;
-			std::vector<double> A;
+			std::vector<double> A, Inv;
 			Band(int32_t InN, int32_t InB) : N(InN), B(InB), A(static_cast<size_t>(InN) * (InB + 1), 0.0) {}
 			double& At(int32_t i, int32_t j) { return i >= j ? A[static_cast<size_t>(i) * (B + 1) + (i - j)] : A[static_cast<size_t>(j) * (B + 1) + (j - i)]; }
 
@@ -347,27 +351,41 @@ namespace georoads
 						At(i, j) = i == j ? std::sqrt(std::max(S, 1.0e-18)) : S / At(j, j);
 					}
 				}
+				Inv.resize(N);
+				for (int32_t i = 0; i < N; ++i)
+				{
+					Inv[i] = 1.0 / At(i, i);
+				}
 			}
 
 			void Solve(std::vector<double>& X)
 			{
+				// (the laying's inner loop, straight on the rows as they are stored, row i's entry k its column i - k. Each sample waits
+				// on the one before, so what one sample costs is the whole cost: times one over the diagonal, kept from Factor, where
+				// it divided: a division is three times a multiplication's wait)
+				const double* Under = Inv.data();
+				const double* Rows = A.data();
+				double* V = X.data();
+				const int32_t W = B + 1;
 				for (int32_t i = 0; i < N; ++i)
 				{
-					double S = X[i];
-					for (int32_t k = std::max(0, i - B); k < i; ++k)
+					const double* Row = Rows + static_cast<size_t>(i) * W;
+					double S = V[i];
+					for (int32_t k = std::min(B, i); k >= 1; --k)
 					{
-						S -= At(i, k) * X[k];
+						S -= Row[k] * V[i - k];
 					}
-					X[i] = S / At(i, i);
+					V[i] = S * Under[i];
 				}
 				for (int32_t i = N - 1; i >= 0; --i)
 				{
-					double S = X[i];
-					for (int32_t k = i + 1; k <= std::min(N - 1, i + B); ++k)
+					double S = V[i];
+					const int32_t Last = std::min(B, N - 1 - i);
+					for (int32_t k = 1; k <= Last; ++k)
 					{
-						S -= At(k, i) * X[k];
+						S -= Rows[static_cast<size_t>(i + k) * W + k] * V[i + k];
 					}
-					X[i] = S / At(i, i);
+					V[i] = S * Under[i];
 				}
 			}
 		};
@@ -386,8 +404,12 @@ namespace georoads
 			const double KMax = 1.0 / Radius;
 			auto Diag = [&](int32_t i) { return -2.0 * Inv2 + Kref[i] * Kref[i]; };
 			// (K: row i of the turning's change for inner i, columns i-1..i+1; D: how the turning changes, rows r at columns r..r+3)
-			constexpr double Rho = 1.0, Sigma = 1.0e-6, Alpha = 1.6;
-			Band M(N, 3);
+			// (Rho, how hard the bounds pull against the smoothness, sets itself as the step runs: fixed at 1 it was a thousand times the
+			// pull to the map's line, so a stretch clear of its bounds crept to its answer: 4 steps in 10 ran all 1500 turns unsettled,
+			// 143 of the laying's 146 s. When what is left to settle on one side is over three times the other, Rho moves to even them
+			// and the matrix is factored again: cheap, its band is 3)
+			constexpr double Sigma = 1.0e-6, Alpha = 1.6, TurnPrice = 500.0;
+			double Rho = 1.0;
 			std::vector<double> Q(N, 0.0);
 			for (int32_t r = 0; r + 3 < N; ++r)
 			{
@@ -395,30 +417,47 @@ namespace georoads
 				const double Dk = (Kref[r + 2] - Kref[r + 1]) / H;
 				for (int32_t a = 0; a < 4; ++a)
 				{
-					for (int32_t b = 0; b <= a; ++b)
-					{
-						M.At(r + a, r + b) += H * Row[a] * Row[b];
-					}
 					Q[r + a] += H * Row[a] * Dk;
-				}
-			}
-			for (int32_t i = 1; i + 1 < N; ++i)
-			{
-				const double Row[3] = { Inv2, Diag(i), Inv2 };
-				for (int32_t a = 0; a < 3; ++a)
-				{
-					for (int32_t b = 0; b <= a; ++b)
-					{
-						M.At(i - 1 + a, i - 1 + b) += Rho * Row[a] * Row[b];
-					}
 				}
 			}
 			for (int32_t i = 0; i < N; ++i)
 			{
-				M.At(i, i) += MiddlePull + Sigma + Rho;
 				Q[i] -= MiddlePull * C[i];
 			}
-			M.Factor();
+			auto Build = [&](double ForRho)
+			{
+				Band B(N, 3);
+				for (int32_t r = 0; r + 3 < N; ++r)
+				{
+					const double Row[4] = { -Inv2 / H, (Inv2 - Diag(r + 1)) / H, (Diag(r + 2) - Inv2) / H, Inv2 / H };
+					for (int32_t a = 0; a < 4; ++a)
+					{
+						for (int32_t b = 0; b <= a; ++b)
+						{
+							B.At(r + a, r + b) += H * Row[a] * Row[b];
+						}
+					}
+				}
+				for (int32_t i = 1; i + 1 < N; ++i)
+				{
+					const double Row[3] = { Inv2, Diag(i), Inv2 };
+					for (int32_t a = 0; a < 3; ++a)
+					{
+						for (int32_t b = 0; b <= a; ++b)
+						{
+							B.At(i - 1 + a, i - 1 + b) += ForRho * Row[a] * Row[b];
+						}
+					}
+				}
+				for (int32_t i = 0; i < N; ++i)
+				{
+					B.At(i, i) += MiddlePull + Sigma + ForRho;
+				}
+				B.Factor();
+				return B;
+			};
+			Band M = Build(Rho);
+			int32_t NextTune = 10;
 			const int32_t Rows = N + N - 2;
 			std::vector<double> L(Rows), U(Rows);
 			for (int32_t i = 0; i < N; ++i)
@@ -471,7 +510,12 @@ namespace georoads
 				for (int32_t j = 0; j < Rows; ++j)
 				{
 					const double Zr = Alpha * Zt[j] + (1.0 - Alpha) * Z[j];
-					const double Zn = std::clamp(Zr + Y[j] / Rho, L[j], U[j]);
+					// (the sideways bounds are hard; the turning's limit gives, at a price (TurnPrice a unit short, squared). Hard, a bend
+					// the step's half metre could not open had no answer at all: 9 in 10 of the steps that ran all 1500 turns were
+					// these, still short at the end by what they were short at turn 300, and the line they left was wherever turn
+					// 1500 found it. With a price there is always an answer and the step settles on it)
+					const double V = Zr + Y[j] / Rho, Held = std::clamp(V, L[j], U[j]);
+					const double Zn = j < N ? Held : V - (V - Held) * (TurnPrice / (TurnPrice + Rho));
 					Y[j] += Rho * (Zr - Zn);
 					Prim = std::max(Prim, std::abs(Ax[j] - Zn));
 					Dual = std::max(Dual, std::abs(Rho * (Zn - Z[j])));
@@ -480,6 +524,16 @@ namespace georoads
 				if (It > 0 && Prim < 1.0e-4 && Dual < 1.0e-4)
 				{
 					break;
+				}
+				if (It == NextTune)
+				{
+					NextTune *= 2;
+					const double Ratio = std::sqrt(std::max(Prim, 1.0e-12) / std::max(Dual, 1.0e-12));
+					if (Ratio > 3.0 || Ratio < 1.0 / 3.0)
+					{
+						Rho = std::clamp(Rho * std::clamp(Ratio, 0.1, 10.0), 1.0e-4, 1.0e3);
+						M = Build(Rho);
+					}
 				}
 			}
 			return X;
@@ -641,7 +695,7 @@ namespace georoads
 		}
 	}
 
-	void AlignRoads(RoadGraph& Graph, const ParallelForFn& ParallelFor, const LogFn& Log)
+	void AlignRoads(RoadGraph& Graph, const ParallelForFn& ParallelFor, const LogFn& Log, const WorkStore& Store)
 	{
 		const double Start = Seconds();
 		const std::vector<Stroke> Streets = Strokes(Graph);
@@ -784,6 +838,117 @@ namespace georoads
 			Pinned += static_cast<int32_t>(P.size());
 		}
 
+		// the laid lines from the last load, when the same streets went in: every street's map line, its limits and what holds it,
+		// and the build of this file, as one number kept with them. Kept as they are written into the graph (each piece's points,
+		// each moved node), whole doubles, so a load from the store is the same road to the last bit
+		uint64_t Mark64 = 1469598103934665603ull;	// (FNV-1a)
+		auto Take = [&Mark64](const void* Data, size_t Size)
+		{
+			const unsigned char* Byte = static_cast<const unsigned char*>(Data);
+			for (size_t k = 0; k < Size; ++k)
+			{
+				Mark64 = (Mark64 ^ Byte[k]) * 1099511628211ull;
+			}
+		};
+		auto TakeMarks = [&Take](const std::vector<Mark>& List)
+		{
+			for (const Mark& M : List)
+			{
+				const double Values[3] = { M.Frac, M.At.X, M.At.Y };
+				const int32_t Whole[2] = { M.Node, M.bHeld ? 1 : 0 };
+				Take(Values, sizeof(Values));
+				Take(Whole, sizeof(Whole));
+			}
+		};
+		if (Store.Read && Store.Write)
+		{
+			const char* Build = BuildStampRoadAlign();
+			Take(Build, std::strlen(Build));
+			for (int32_t s = 0; s < Count; ++s)
+			{
+				const int32_t Sizes[4] = { static_cast<int32_t>(Sketches[s].size()), static_cast<int32_t>(Marks[s].size()), static_cast<int32_t>(Pins[s].size()), static_cast<int32_t>(Streets[s].Pieces.size()) };
+				const double Limits[2] = { Corridors[s], Radii[s] };
+				Take(Sizes, sizeof(Sizes));
+				Take(Limits, sizeof(Limits));
+				for (const Vec2& P : Sketches[s])
+				{
+					const double At[2] = { P.X, P.Y };
+					Take(At, sizeof(At));
+				}
+				TakeMarks(Marks[s]);
+				TakeMarks(Pins[s]);
+				for (const auto& [EdgeIndex, bBack] : Streets[s].Pieces)
+				{
+					const int32_t Piece[2] = { EdgeIndex, bBack ? 1 : 0 };
+					Take(Piece, sizeof(Piece));
+				}
+			}
+			std::vector<uint8_t> Bytes;
+			if (Store.Read(Bytes) && Bytes.size() >= 16 && std::memcmp(Bytes.data(), "GDLAID01", 8) == 0 && std::memcmp(Bytes.data() + 8, &Mark64, 8) == 0)
+			{
+				size_t At = 16;
+				bool bWhole = true;
+				auto Get = [&](void* Out, size_t Size)
+				{
+					bWhole &= At + Size <= Bytes.size();
+					if (bWhole)
+					{
+						std::memcpy(Out, Bytes.data() + At, Size);
+						At += Size;
+					}
+				};
+				// (read whole before anything is written into the graph: a file cut short changes nothing)
+				std::vector<std::pair<int32_t, Vec2>> Moved;
+				std::vector<std::pair<int32_t, std::vector<Vec2>>> Read;
+				int32_t Fitted = 0, NumMoved = 0, NumLaid = 0;
+				Get(&Fitted, 4);
+				Get(&NumMoved, 4);
+				Get(&NumLaid, 4);
+				bWhole &= NumMoved >= 0 && NumLaid >= 0 && static_cast<size_t>(NumMoved) <= Graph.Nodes.size() * 4 && static_cast<size_t>(NumLaid) <= Graph.Edges.size();
+				for (int32_t k = 0; bWhole && k < NumMoved; ++k)
+				{
+					int32_t Node = 0;
+					double P[2] = { 0.0, 0.0 };
+					Get(&Node, 4);
+					Get(P, 16);
+					bWhole &= Node >= 0 && Node < static_cast<int32_t>(Graph.Nodes.size());
+					Moved.push_back({ Node, Vec2(P[0], P[1]) });
+				}
+				for (int32_t k = 0; bWhole && k < NumLaid; ++k)
+				{
+					int32_t Edge = 0, Points = 0;
+					Get(&Edge, 4);
+					Get(&Points, 4);
+					bWhole &= Edge >= 0 && Edge < static_cast<int32_t>(Graph.Edges.size()) && Points >= 2 && At + static_cast<size_t>(std::max(Points, 0)) * 16 <= Bytes.size();
+					std::vector<Vec2> Line;
+					for (int32_t i = 0; bWhole && i < Points; ++i)
+					{
+						double P[2] = { 0.0, 0.0 };
+						Get(P, 16);
+						Line.push_back(Vec2(P[0], P[1]));
+					}
+					Read.push_back({ Edge, std::move(Line) });
+				}
+				if (bWhole && At == Bytes.size())
+				{
+					for (const auto& [Node, P] : Moved)
+					{
+						Graph.Nodes[Node].Position = P;
+					}
+					for (auto& [Edge, Line] : Read)
+					{
+						Graph.Edges[Edge].Points = std::move(Line);
+					}
+					if (Log)
+					{
+						Log(Format("[Roads] alignments: %d of %d streets, laid as designed lines on an earlier load, read back from the store (%d pieces, %.1f MB, %.2f s)",
+							Fitted, Count, NumLaid, Bytes.size() / 1048576.0, Seconds() - Start));
+					}
+					return;
+				}
+			}
+		}
+
 		std::vector<Laid> Lines(Count);
 		const ParallelForFn Run = ParallelFor ? ParallelFor : ParallelForFn(&ThreadsParallelFor);
 		// (the checker's first loop, with the new road stack: a street laid with a bend still tighter than its vehicle turns is
@@ -808,6 +973,7 @@ namespace georoads
 		// junction) moves onto the line
 		int32_t Fitted = 0, Pieces = 0, TightBefore = 0, TightAfter = 0;
 		std::vector<double> Offs;
+		std::vector<int32_t> MovedNodes, LaidEdges;	// (for the store)
 		for (int32_t s = 0; s < Count; ++s)
 		{
 			const Laid& L = Lines[s];
@@ -824,6 +990,7 @@ namespace georoads
 				if (!Marks[s][m].bHeld)
 				{
 					Graph.Nodes[Marks[s][m].Node].Position = L.Line[L.MarkAt[m]] * 100.0;
+					MovedNodes.push_back(Marks[s][m].Node);
 				}
 			}
 			for (size_t p = 0; p < Streets[s].Pieces.size(); ++p)
@@ -854,8 +1021,42 @@ namespace georoads
 				Points.front() = Graph.Nodes[Edge.StartNode].Position;
 				Points.back() = Graph.Nodes[Edge.EndNode].Position;
 				Edge.Points = std::move(Points);
+				LaidEdges.push_back(EdgeIndex);
 				++Pieces;
 			}
+		}
+		if (Store.Read && Store.Write)
+		{
+			// (as the graph has them now, every street written in)
+			std::vector<uint8_t> Bytes;
+			auto Put = [&Bytes](const void* Data, size_t Size)
+			{
+				const uint8_t* Byte = static_cast<const uint8_t*>(Data);
+				Bytes.insert(Bytes.end(), Byte, Byte + Size);
+			};
+			const int32_t Counts[3] = { Fitted, static_cast<int32_t>(MovedNodes.size()), static_cast<int32_t>(LaidEdges.size()) };
+			Put("GDLAID01", 8);
+			Put(&Mark64, 8);
+			Put(Counts, sizeof(Counts));
+			for (const int32_t Node : MovedNodes)
+			{
+				const double P[2] = { Graph.Nodes[Node].Position.X, Graph.Nodes[Node].Position.Y };
+				Put(&Node, 4);
+				Put(P, 16);
+			}
+			for (const int32_t EdgeIndex : LaidEdges)
+			{
+				const std::vector<Vec2>& Points = Graph.Edges[EdgeIndex].Points;
+				const int32_t Size = static_cast<int32_t>(Points.size());
+				Put(&EdgeIndex, 4);
+				Put(&Size, 4);
+				for (const Vec2& Point : Points)
+				{
+					const double P[2] = { Point.X, Point.Y };
+					Put(P, 16);
+				}
+			}
+			Store.Write(Bytes);
 		}
 		if (Log)
 		{

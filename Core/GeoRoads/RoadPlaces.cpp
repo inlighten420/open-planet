@@ -3,6 +3,7 @@
 #include "RoadPlaces.h"
 #include "RoadAlign.h"
 #include "RoadCarriageways.h"
+#include "RoadDualEnds.h"
 #include "RoadDesign.h"
 #include "RoadRamps.h"
 
@@ -869,11 +870,13 @@ namespace georoads
 		}
 	}
 
-	int32_t LayRoads(RoadGraph& Graph, const DualRoads& Dual, bool bDriveLeft, bool bAlign, const ParallelForFn& ParallelFor, const LogFn& Log)
+	int32_t LayRoads(RoadGraph& Graph, const DualRoads& Dual, bool bDriveLeft, bool bAlign, const ParallelForFn& ParallelFor, const LogFn& Log, const WorkStore& LaidStreets)
 	{
 		// --- a. dual carriageways as one road (its halves left as two made to fit beside each other); the junctions it makes take
 		// their tags from it ---
 		LayCarriageways(Graph, Dual, bDriveLeft, Log);
+		// (a merge recipe, RoadDualEnds.h: a dual road ending into one two-way road runs to the junction itself, no stubs)
+		JoinDualEnds(Graph, Log);
 		double DualLength = 0.0;
 		for (RoadEdge& Road : Graph.Edges)
 		{
@@ -932,7 +935,7 @@ namespace georoads
 		// --- c. the streets straightened: as designed alignments (the new builder), tunnels laid to flow, bends on arcs ---
 		if (bAlign)
 		{
-			AlignRoads(Graph, ParallelFor, Log);
+			AlignRoads(Graph, ParallelFor, Log, LaidStreets);
 		}
 		LayTunnels(Graph, Log);
 		LayBends(Graph, Log);

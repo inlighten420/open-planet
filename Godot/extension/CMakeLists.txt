@@ -34,6 +34,12 @@ file(GLOB CORE_SOURCES
     ${CORE}/GeoHunt/*.cpp
     ${CORE}/GeoGame/*.cpp)
 
+# (zstd whole, not only its reader: the game packs what it keeps between loads, the road surfaces)
+file(GLOB ZSTD_SOURCES
+    ${CORE}/third_party/zstd/common/*.c
+    ${CORE}/third_party/zstd/compress/*.c
+    ${CORE}/third_party/zstd/decompress/*.c)
+
 add_library(geodrive SHARED
     src/register_types.cpp
     src/geodrive_world.cpp
@@ -49,13 +55,14 @@ add_library(geodrive SHARED
     src/http_fetch.cpp
     src/landcover.cpp
     ${CORE_SOURCES}
-    ${CORE}/third_party/zstd/zstddeclib.c
+    ${ZSTD_SOURCES}
     ${CORE}/third_party/clipper2/src/clipper.engine.cpp
     ${CORE}/third_party/clipper2/src/clipper.offset.cpp
     ${CORE}/third_party/clipper2/src/clipper.rectclip.cpp)
 target_include_directories(geodrive PRIVATE src ${CORE} ${CORE}/GeoTiles ${CORE}/third_party/zstd
     ${CORE}/third_party/clipper2/include ${CORE}/third_party/cdt/include)
 target_link_libraries(geodrive PRIVATE godot::cpp)
+target_compile_definitions(geodrive PRIVATE ZSTD_DISABLE_ASM)
 if(MSVC)
     target_compile_options(geodrive PRIVATE /utf-8 /EHsc)
     target_compile_definitions(geodrive PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)

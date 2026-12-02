@@ -38,5 +38,5 @@ namespace georoads
 	/** Lays the tagged map flat, in order: dual roads as one road (the junctions it makes tagged by it), roundabouts, the streets
 	 *  straightened (bAlign: as designed alignments, the new builder), ramps' own lanes. Edges and nodes are replaced; before any
 	 *  height is solved. Logs how much the templates built; returns how many places were built from a template. */
-	int32_t LayRoads(RoadGraph& Graph, const DualRoads& Dual, bool bDriveLeft, bool bAlign, const ParallelForFn& ParallelFor, const LogFn& Log);
+	int32_t LayRoads(RoadGraph& Graph, const DualRoads& Dual, bool bDriveLeft, bool bAlign, const ParallelForFn& ParallelFor, const LogFn& Log, const WorkStore& LaidStreets = WorkStore());
 }
