@@ -97,3 +97,33 @@ double ProcessCpuPercent()
 	return 0.0;
 #endif
 }
+
+#ifdef _WIN32
+#include <netlistmgr.h>
+#pragma comment(lib, "ole32.lib")
+#endif
+
+int InternetCostFlags()
+{
+#ifdef _WIN32
+	const HRESULT Init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);	// (S_FALSE / changed mode: COM is already up here)
+	DWORD Cost = 0;
+	INetworkCostManager* Manager = nullptr;
+	if (SUCCEEDED(CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL, __uuidof(INetworkCostManager),
+			reinterpret_cast<void**>(&Manager))) && Manager)
+	{
+		if (FAILED(Manager->GetCost(&Cost, nullptr)))
+		{
+			Cost = 0;
+		}
+		Manager->Release();
+	}
+	if (SUCCEEDED(Init))
+	{
+		CoUninitialize();
+	}
+	return static_cast<int>(Cost);
+#else
+	return 0;
+#endif
+}

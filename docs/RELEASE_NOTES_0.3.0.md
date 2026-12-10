@@ -29,6 +29,31 @@ Playing with friends: everyone should be on 0.3.0, so you all drive the same roa
 - On- and off-ramps run level beside the main road first, then break away onto their own line, as real slip roads do.
 - Forks where roads split onto different levels climb or dive smoothly instead of tearing apart.
 - The road surface is one continuous skin, with no gaps or steps where pieces of road meet.
+- Where a dual carriageway ends into an ordinary two-way road, the road now runs up to the junction and narrows
+  gently, instead of squeezing through two short stubs.
+- Where a road gets wider or narrower, the change is eased over a length that suits the road's speed.
+
+**Loading**
+- The first visit to a place works its roads out once (up to about a minute in a big city). After that the place is
+  kept on your disk and comes back in a fraction of the time.
+- You choose how much disk it may use: Settings, "Visited places kept on disk" (8 GB to start with). When it's full,
+  the places you haven't been to for longest are cleared first.
+
+**Sharing road work (you choose)**
+- The first time the game starts, it asks if you'd like to help build the world. Say yes, and when you're the first
+  player in a place, the roads your PC works out are shared, so the next player there gets them ready-made and loads
+  much faster. Before building a place, the game checks if someone has shared it already.
+- Only the roads are shared, made from open map data. Nothing about you: no name, no position, nothing from your PC.
+- It uses a little of your internet (about 1-3 MB each time you're first in a new place), so it's for uncapped
+  internet only. It never uploads over mobile data, a phone's hotspot or any network Windows has as metered, and you're
+  told every time it does. Turn it on or off any time: Settings, Game, Sharing.
+- After teleporting somewhere new, the last place's far-off trees no longer hang in the sky until you move.
+
+**Map and menus**
+- One map (M): the world in the land's real colours, opened on where you are, with the world around you in a round
+  window.
+- The pause page (Esc) is simpler: Resume, Save this spot, Settings, Exit to main menu, Quit to desktop. Exit to main
+  menu remembers where you are, and Continue brings you back.
 
 **Tunnels**
 - Each tunnel road gets its own tube that fits it. Where tunnels meet, split or run side by side, they share one space

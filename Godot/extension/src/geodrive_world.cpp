@@ -13,6 +13,7 @@
 #include "GeoRoads/RoadSurface.h"
 #include "GeoRoads/RoadSweep.h"
 #include "GeoWorld/Piece.h"
+#include "GeoRoads/RoadHeights.h"
 #include "GeoTraffic/Traffic.h"
 #include "GeoTraffic/RobotDriver.h"
 #include "GeoMesh/Plants.h"
@@ -708,6 +709,8 @@ struct GeodriveWorld::State
 	Vec2 Spawn, SpawnHeading = Vec2(1.0, 0.0);
 	float SpawnHeight = 0.0f;
 	std::string SpawnRoad;
+	std::string StartBox;	// (the area's first piece: its road work's names, and whether it was worked out on this load)
+	bool bStartWorkNew = false;
 
 	// files, mapped once
 	std::vector<std::unique_ptr<MappedFile>> Regions;
@@ -1520,6 +1523,10 @@ void GeodriveWorld::_bind_methods()
 	ClassDB::bind_method(D_METHOD("is_loading"), &GeodriveWorld::is_loading);
 	ClassDB::bind_method(D_METHOD("get_error"), &GeodriveWorld::get_error);
 	ClassDB::bind_method(D_METHOD("get_spawn"), &GeodriveWorld::get_spawn);
+	ClassDB::bind_method(D_METHOD("shared_work_name", "lat", "lon"), &GeodriveWorld::shared_work_name);
+	ClassDB::bind_static_method("GeodriveWorld", D_METHOD("road_code_stamp"), &GeodriveWorld::road_code_stamp);
+	ClassDB::bind_static_method("GeodriveWorld", D_METHOD("internet_cost"), &GeodriveWorld::internet_cost);
+	ClassDB::bind_method(D_METHOD("get_start_work"), &GeodriveWorld::get_start_work);
 	ClassDB::bind_method(D_METHOD("set_focus", "position", "velocity"), &GeodriveWorld::set_focus);
 	ClassDB::bind_method(D_METHOD("is_solid_at", "position"), &GeodriveWorld::is_solid_at);
 	ClassDB::bind_method(D_METHOD("get_status"), &GeodriveWorld::get_status);
@@ -1681,17 +1688,54 @@ void GeodriveWorld::start_area(double Lat, double Lon)
 	S.Error.clear();
 	S.bStarted = true;
 	S.bReady = false;
+	S.StartBox.clear();
+	S.bStartWorkNew = false;
 	S.QuietSince = -1.0;
 	S.StartedAt = Seconds();
 	S.StartLat = Lat;
 	S.StartLon = Lon;
-	S.Projection = georoads::Projection(Lat, Lon);
+	double OriginLat = Lat, OriginLon = Lon;
+	geoworld::GridPoint(OriginLat, OriginLon);	// (the map's coordinates from the grid, not the start: the same for everyone starting near)
+	S.Projection = georoads::Projection(OriginLat, OriginLon);
 	S.RenderOrigin = Vec2();
 	S.bUK = InUK(Lat, Lon);
 	S.Focus = Vector3();
 	double South, West, North, East;
 	geoworld::BoxAround(Lat, Lon, S.SizeKm(), South, West, North, East);
-	S.LaunchPiece(South, West, North, East, true, Vec2(0.0, 0.0));
+	S.LaunchPiece(South, West, North, East, true, S.Projection.ToWorld(Lat, Lon));	// (the start: no longer the map's 0, 0)
+}
+
+String GeodriveWorld::road_code_stamp()
+{
+	uint64_t Value = 1469598103934665603ull;	// (FNV-1a, as the stored work's own names)
+	for (const unsigned char C : georoads::RoadsBuildStamp())
+	{
+		Value = (Value ^ C) * 1099511628211ull;
+	}
+	char Text[17];
+	std::snprintf(Text, sizeof(Text), "%016llx", static_cast<unsigned long long>(Value));
+	return String(std::string(Text).substr(0, 8).c_str());
+}
+
+int GeodriveWorld::internet_cost()
+{
+	return InternetCostFlags();
+}
+
+String GeodriveWorld::shared_work_name(double lat, double lon) const
+{
+	geoworld::GridPoint(lat, lon);
+	char Text[96];
+	std::snprintf(Text, sizeof(Text), "%.5f_%.5f-%.0fkm-", lat, lon, World->SizeKm());
+	return String(Text) + road_code_stamp();
+}
+
+Dictionary GeodriveWorld::get_start_work() const
+{
+	Dictionary Out;
+	Out["box"] = String(World->StartBox.c_str());
+	Out["new"] = World->bStartWorkNew;
+	return Out;
 }
 
 Dictionary GeodriveWorld::get_spawn() const
@@ -1784,6 +1828,8 @@ void GeodriveWorld::_process(double Delta)
 				S.SpawnHeading = Piece->Core->SpawnHeading;
 				S.SpawnHeight = Piece->Core->SpawnHeight;
 				S.SpawnRoad = Piece->Core->SpawnRoad;
+				S.StartBox = Piece->Core->StoreBox;
+				S.bStartWorkNew = Piece->Core->bRoadWorkNew;
 				S.RenderOrigin = Vec2(std::round(S.Spawn.X / 100000.0) * 100000.0, std::round(S.Spawn.Y / 100000.0) * 100000.0);
 				S.Focus = S.Render(S.Spawn, S.SpawnHeight);
 				UtilityFunctions::print(vformat("Geodrive: area ready to stream in %.1f s: %s; start on %s", Seconds() - S.StartedAt,

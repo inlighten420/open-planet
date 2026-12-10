@@ -72,6 +72,11 @@ namespace geoworld
 		float SpawnHeight = 0.0f;
 		std::string SpawnRoad;
 
+		/** The start of the names its road work is stored under in Cache/roads (8 hex: the box), and whether that work was
+		 *  worked out on this load (not read back): what can be shared with other players */
+		std::string StoreBox;
+		bool bRoadWorkNew = false;
+
 		/** The road scan, when asked for (PieceRequest::bScanRoads) */
 		bool bScanned = false;
 		RoadScanResult Scan;
@@ -186,7 +191,13 @@ namespace geoworld
 	/** Splits a mesh into squares of Size (world cm) by each triangle's centre */
 	void SplitIntoTiles(const geoground::MeshData& Mesh, double Size, std::map<Cell, geoground::MeshData>& Out);
 
-	/** The box (degrees) Km across centred on a point */
+	/** The nearest point of a fixed 2 km grid (GEODRIVE_NOGRID=1: the point as it is). Boxes are centred on it, and the
+	 *  world's map coordinates start from it, so the road work stored for a box is the same for every player who starts in
+	 *  that 2 km square */
+	void GridPoint(double& Lat, double& Lon);
+
+	/** The box (degrees) Km across round a point, centred on the nearest point of a fixed 2 km grid (so boxes, and the road
+	 *  work stored for them, are the same for every player) */
 	void BoxAround(double Lat, double Lon, double Km, double& South, double& West, double& North, double& East);
 
 	/** A piece's size (km) for the memory there is (as the Unreal game picks it): 8, 12 or 16 km by total RAM (GB) */

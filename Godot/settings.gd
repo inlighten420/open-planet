@@ -40,6 +40,7 @@ var cockpit_fov := 80
 var body_height := 194	# cm: the player's own height (walking, and the driver's eyes in the cockpit); 6' 4", the player's own
 var world_size := 0	# km; 0 = by the memory there is
 var road_store_gb := 8	# GB of visited places kept on disk (Cache/roads); the longest unvisited cleared first
+var share_work := -1	# sharing the road work worked out here with other players: -1 not asked yet (the start screen asks once), 0 no, 1 yes
 var traffic_cars := 0	# 0-150, a third of them parked
 var building_tenths := 0	# tenths of a km; 0 = all (7 km)
 var detail_km := 7	# km: how far roads, buildings and the detailed ground are built (the Unreal game's too)
@@ -67,7 +68,7 @@ var road_lines := false	# the roads' centrelines drawn (debug)
 var scan_roads := false	# scan every road of each piece built (debug)
 var preset := 2
 var render_scale := 100
-var pixel_style := 2	# the picture style: 0 normal, 1-3 the pixel look, finer to chunkier (pixel_look.gd)
+var pixel_style := 0	# the picture style: 0 normal (the default), 1-3 the pixel look (an extra to find in Settings), finer to chunkier (pixel_look.gd)
 var anti_aliasing := 3
 var shadows := 2
 var lighting := 2	# the sun's haze, contact shadows, glow (lighting.gd)
@@ -123,6 +124,7 @@ func load_all() -> void:
 				sound_levels[key] = clampf(float(part.get_slice(",", 1).replace(")", "").strip_edges()), 0.0, 2.0)
 	preset = clampi(_int(g, "Preset", preset), 0, PRESETS.size() - 1)
 	road_store_gb = clampi(_int(g, "RoadStoreGB", road_store_gb), ROAD_STORE_GB[0], ROAD_STORE_GB[-1])
+	share_work = clampi(_int(g, "ShareWork", share_work), -1, 1)
 	render_scale = clampi(_int(g, "RenderScale", render_scale), 50, 100)
 	pixel_style = clampi(_int(g, "PixelStyle", pixel_style), 0, PixelLook.NAMES.size() - 1)
 	anti_aliasing = clampi(_int(g, "AntiAliasing", anti_aliasing), 0, 3)

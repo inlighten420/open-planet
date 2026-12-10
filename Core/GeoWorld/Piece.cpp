@@ -148,8 +148,25 @@ namespace geoworld
 		}
 	}
 
+	void GridPoint(double& Lat, double& Lon)
+	{
+		if (std::getenv("GEODRIVE_NOGRID"))
+		{
+			return;
+		}
+		const double Pi = 3.14159265358979323846;
+		const double LatStep = 2.0 / 111.32;
+		Lat = std::round(Lat / LatStep) * LatStep;
+		const double LonStep = 2.0 / (111.32 * std::cos(Lat * Pi / 180.0));
+		Lon = std::round(Lon / LonStep) * LonStep;
+	}
+
 	void BoxAround(double Lat, double Lon, double Km, double& South, double& West, double& North, double& East)
 	{
+		// (centred on the fixed 2 km grid, not on the point itself: everyone who starts in the same 2 km square gets the same
+		// box, so the same stored road work, which can then be shared. At most ~1.4 km off the point: well inside even a
+		// dense city's 5 km piece)
+		GridPoint(Lat, Lon);
 		const double HalfLat = Km * 0.5 / 111.32;
 		const double HalfLon = Km * 0.5 / (111.32 * std::cos(Lat * 3.14159265358979323846 / 180.0));
 		South = Lat - HalfLat;
@@ -373,6 +390,7 @@ namespace geoworld
 		Stage("Road heights");
 		// (the truth test: the roads as they would come out without the fine heights; the ground after keeps them, to measure by)
 		P->Raster->bIgnoreFine = R.bTruth && P->bUsedLidar;
+		P->StoreBox = PieceImpl::RoadSolveKey(R, *P, 0.0f).substr(0, 8);
 		// (a solve stored from before, when it fits; else solved afresh with the time a big interchange needs, and stored)
 		// (GEODRIVE_NOSTORE=1: for trying a solver setting, which the stored solve's name does not cover: two runs with different
 		// settings read the same stored solve and looked identical)
@@ -432,6 +450,7 @@ namespace geoworld
 			{
 				const std::vector<uint8_t> Bytes = geotile::EncodeRoads(Raw);
 					R.WriteRoadSolve(SolveKey, Bytes);
+				P->bRoadWorkNew = true;
 				Log(Format("[Heights] road solve stored for next time (%d road pieces, %.0f KB)", static_cast<int32_t>(Raw.Roads.size()), Bytes.size() / 1024.0));
 				// (and the roads carry on from here as the store has them, whole centimetres, each junction at its first road's end
 				// as Terrain::ApplyRoadBake leaves it: this load and the next then build on the very same roads, so what is kept

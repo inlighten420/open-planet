@@ -1,0 +1,15 @@
+# The road work relay as a Cloudflare Worker: Tools/relay/README.md says how to put it online
+name = "open-planet-relay"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true	# (online at open-planet-relay.inlighten.workers.dev)
+preview_urls = false
+
+[vars]
+REPO = "inlighten420/open-planet-roads"
+
+# (at most 10 uploads a minute from one address)
+[[ratelimits]]
+name = "LIMITER"
+namespace_id = "1001"
+simple = { limit = 10, period = 60 }

@@ -92,6 +92,10 @@ var golf_test := false	# --golftest (at Steenberg: -34.068, 18.427): the clubs' 
 var gen_test := false	# --gentest: the world's games round the start (Cape Town): made, each a booth, a race on the road
 var region_fetch: Node	# region_fetch.gd: somewhere with no map yet, made in the background
 const REGION_FETCH := preload("res://region_fetch.gd")
+var shared_roads: Node	# shared_roads.gd: a place's road work fetched before it is built, and sent after (if the player said yes)
+var shared_test := false	# --sharedroads: fetch and send in a test too (tests leave it off: their loads stay their own)
+var relay_override := ""	# --relay=<url>: where road work is sent (a test relay)
+var _shared_waiting := false	# (an area's shared road work being asked for: the world is started once it's in)
 var loading: LoadingScreen
 var world_map: WorldMap
 var net: GameNet
@@ -384,6 +388,10 @@ func _ready() -> void:
 			reload_test = true
 		elif arg == "--sendtest":
 			send_test = true
+		elif arg == "--sharedroads":
+			shared_test = true
+		elif arg.begins_with("--relay="):
+			relay_override = arg.substr(8)
 		elif arg.begins_with("--dumproads="):
 			dump_roads_path = arg.substr(12)
 		elif arg == "--racepic":
@@ -499,6 +507,12 @@ func _ready() -> void:
 	region_fetch = REGION_FETCH.new()
 	region_fetch.main = self
 	add_child(region_fetch)
+	shared_roads = preload("res://shared_roads.gd").new()
+	shared_roads.main = self
+	shared_roads.enabled = shared_test or not testing
+	if relay_override != "":
+		shared_roads.relay = relay_override
+	add_child(shared_roads)
 	region_fetch.ready_to_go.connect(_drive_to)
 	region_fetch.ready_to_join.connect(func(lat: float, lon: float, place_name: String): _start_area(lat, lon, place_name, true))
 	menu.save_spot_requested.connect(_save_spot)
@@ -656,7 +670,11 @@ func _start_area(lat: float, lon: float, place_name: String, from_host: bool = f
 		came_from = world.to_lat_lon(car.global_position)	# (if the new area can't be built, the car goes back there)
 	if km <= 0.0:
 		world.piece_km = settings.world_size	# (the World pieces setting, for each new area)
-	world.start_area(lat, lon)
+	# (its shared road work first, if there is any: a few seconds at most; then the world starts building)
+	_shared_waiting = true
+	shared_roads.fetch(world, lat, lon, func():
+		_shared_waiting = false
+		world.start_area(lat, lon))
 	if lighting:
 		lighting.set_place(lat)	# (the sun as it is at this latitude)
 	if aviation:
@@ -686,6 +704,8 @@ func _start_area(lat: float, lon: float, place_name: String, from_host: bool = f
 
 # While a new area loads or a far teleport streams in: then the car goes to the start, or to the road nearest the place
 func _update_waiting() -> void:
+	if _shared_waiting:
+		return	# (the world isn't started yet: what it says is still the last area's)
 	var error: String = world.get_error()
 	if error != "":
 		hud.set_status("Couldn't build here: " + error, 10.0)

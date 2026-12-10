@@ -231,6 +231,8 @@ func show_page(new_page: String) -> void:
 			_demos_page()
 		"report":
 			_report_page()
+		"share_ask":
+			_share_ask_page()
 		_:
 			_main_page()
 	# the first button (or the open settings tab) takes the keys and the gamepad
@@ -408,6 +410,11 @@ func _focus_next(from: Button) -> void:
 # The start screen: the one big thing is going back to where you were; then somewhere new (the globe: click a spot),
 # friends; settings and quit small at the bottom
 func _start_page() -> void:
+	# (the first start: asked once, before anything else; never in a test, whose settings aren't kept)
+	if settings and settings.share_work < 0 and not UnrealSettings.in_memory_only and DisplayServer.get_name() != "headless":
+		page = "share_ask"
+		_share_ask_page()
+		return
 	_subtitle.text = "The real world, on foot, by car or plane.    Version %s" % GameSettings.VERSION
 	if _update_version != "":
 		# (not the one Enter presses: that stays Continue)
@@ -441,6 +448,29 @@ func _start_page() -> void:
 
 
 var _airport_list: VBoxContainer
+
+
+# Asked once, at the first start: share the road work this PC does with everyone (the answer kept; Settings, World
+# changes it). Said as the good thing it is: the first player in a place works its roads out, everyone after gets it.
+func _share_ask_page() -> void:
+	_subtitle.text = "Before you start: one question"
+	_heading("Help build the world?")
+	_note("The first time anyone visits a place, their PC works out its roads: how they curve, how high they run, how junctions and tunnels fit. That can take up to a minute in a big city.")
+	_note("Share yours, and the next player who goes there gets them ready-made: you're helping us build the world, making it load faster for everyone.")
+	_note("Only the roads are shared, made from open map data (OpenStreetMap). Nothing about you: no name, no position, no pictures, nothing from your PC.")
+	_note("It uses your internet: about 1-3 MB each time you're the first in a new place. So only say yes on uncapped internet. It's never sent over mobile data, a phone's hotspot or any network Windows has as metered, and you're told every time it uploads.")
+	var gap := Control.new()
+	gap.custom_minimum_size = Vector2(0, 10)
+	_content.add_child(gap)
+	_button("Yes, my internet is uncapped: share", _answer_share.bind(1), "Thank you! A few MB now and then, while you play", true, 28)
+	_button("Not now", _answer_share.bind(0), "Your road work stays on this PC. You can turn sharing on any time: Settings, Game", true, 22)
+
+
+func _answer_share(answer: int) -> void:
+	settings.share_work = answer
+	settings.save_godot("ShareWork", answer)
+	print("Geodrive: sharing the road work: ", "yes" if answer == 1 else "no")
+	show_page("main")
 
 
 # The phone's Map: every way to go, on one page (you arrive on foot by your car)
@@ -1144,6 +1174,13 @@ var advanced_open := false	# (the Game tab's debug settings, shown only when ask
 
 func _game_settings() -> void:
 	var s := settings
+	_heading("Sharing")
+	_stepper("Share your road work", func(_d: int):
+		s.share_work = 0 if s.share_work == 1 else 1
+		s.save_godot("ShareWork", s.share_work),
+		func(): return "On" if s.share_work == 1 else "Off")
+	_note("Shares the roads your PC works out (open map data only, nothing about you), so the next player in that place gets them ready-made and loads faster. Uncapped internet only: about 1-3 MB per new place, never on metered connections, and you're told each time.")
+	_heading("The game")
 	_stepper("Traffic", func(d: int):
 		# steps of 5 up to 40, then 10 (up to 150)
 		var cars := s.traffic_cars

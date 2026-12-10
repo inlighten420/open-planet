@@ -100,6 +100,16 @@ namespace godot
 		/** Where to start: "position" (on a main road near the place), "heading", "road" */
 		Dictionary get_spawn() const;
 
+		/** Sharing road work: the name the first piece of an area started at lat, lon is shared under (its grid point, the
+		 *  piece size and the road code's stamp: the same for every player on this version starting in that 2 km square),
+		 *  the road code's stamp alone, and the area's first piece: "box" (the start of its files' names in Cache/roads)
+		 *  and "new" (worked out on this load, so worth sharing) */
+		String shared_work_name(double lat, double lon) const;
+		static String road_code_stamp();
+		/** The internet connection's cost as Windows tells it (InternetCostFlags): 1 = uncapped as far as it knows */
+		static int internet_cost();
+		Dictionary get_start_work() const;
+
 		/** The world streams in round this point (Godot axes, m); Velocity says which way the next piece should go */
 		void set_focus(const Vector3& Position, const Vector3& Velocity);
 
